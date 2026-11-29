@@ -45,14 +45,47 @@ jobs:
         name: build_log_${{ matrix.os }}
         path: build_log.txt
 
+    - name: Stage Windows Release
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $artefacts = "build/SteganographyPlugin_artefacts/Release"
+        $out = "dist/Windows"
+
+        New-Item -ItemType Directory -Force -Path "$out/Standalone" | Out-Null
+        Copy-Item "$artefacts/Standalone/*" "$out/Standalone" -Recurse -Force
+
+        New-Item -ItemType Directory -Force -Path "$out/VST3" | Out-Null
+        Copy-Item "$artefacts/VST3/DWT Steganography.vst3" "$out/VST3" -Recurse -Force
+
+        Copy-Item "INSTALL_WINDOWS.txt" "$out" -Force
+
+        # A package without the ONNX Runtime / VC++ runtime DLLs cannot be loaded
+        # by Windows at all, so verify that the artefacts are self-contained.
+        $required = @(
+          "Standalone/DWT Steganography.exe",
+          "Standalone/onnxruntime.dll",
+          "Standalone/vcruntime140.dll",
+          "Standalone/msvcp140.dll",
+          "VST3/DWT Steganography.vst3/Contents/x86_64-win/DWT Steganography.vst3",
+          "VST3/DWT Steganography.vst3/Contents/x86_64-win/onnxruntime.dll",
+          "VST3/DWT Steganography.vst3/Contents/x86_64-win/vcruntime140.dll",
+          "VST3/DWT Steganography.vst3/Contents/x86_64-win/msvcp140.dll"
+        )
+        $missing = $required | Where-Object { -not (Test-Path (Join-Path $out $_)) }
+        if ($missing) {
+          Write-Error ("Release package is incomplete, missing: " + ($missing -join ", "))
+          exit 1
+        }
+
+        Get-ChildItem -Recurse "$out" | Select-Object FullName, Length | Format-Table -AutoSize
+
     - name: Archive Windows Artifacts
       if: runner.os == 'Windows'
       uses: actions/upload-artifact@v4
       with:
         name: SIGIL_DWT_Windows
-        path: |
-          build/SteganographyPlugin_artefacts/Release/Standalone/DWT Steganography.exe
-          build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
+        path: dist/Windows
 
     - name: Archive macOS Artifacts
       if: runner.os == 'macOS'

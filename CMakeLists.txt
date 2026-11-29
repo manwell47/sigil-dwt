@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
 
+# Link the MSVC C/C++ runtime statically. Without this the released binaries
+# need the "Microsoft Visual C++ 2015-2022 Redistributable" to be installed on
+# the end-user machine, which is the usual reason a plugin works on the
+# developer PC (VS installed) and silently fails to load on a clean one.
+# NOTE: this must be set before the first project()/enable_language() call, which
+# is also why it is not wrapped in `if(MSVC)` (MSVC is undefined at this point);
+# the variable is simply ignored by non-MSVC toolchains.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 project(SteganographyPlugin VERSION 1.0.0)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -87,3 +96,87 @@ target_include_directories(SteganographyPlugin
 # Add juce_add_binary_data later when we have the onnx model
 juce_add_binary_data(BinaryData SOURCES "Assets/model.onnx")
 target_link_libraries(SteganographyPlugin PRIVATE BinaryData)
+
+# -----------------------------------------------------------------------------
+# Windows deployment
+#
+# The Windows builds import `onnxruntime.dll` (plus the msvcp140/vcruntime140
+# family that OnnxRuntime itself links against). If those files are not next to
+# the binary, Windows refuses to load the module *before any code runs*:
+# the standalone app exits silently and DAWs just report "failed to load".
+#
+# Here we copy the required DLLs next to both the Standalone .exe and the
+# .vst3 bundle (Contents/<arch>-win) so the produced artefacts are self-contained.
+# -----------------------------------------------------------------------------
+if(WIN32)
+    # Locate the app-local VC++ runtime DLLs that ship with the MSVC redist.
+    # VCToolsRedistDir is only exported inside a VS developer prompt, so the
+    # standard Visual Studio / Build Tools install locations are probed too.
+    set(MSVC_CRT_DLLS "")
+    set(_msvc_crt_dir "")
+    set(_redist_roots "")
+
+    if(DEFINED ENV{VCToolsRedistDir})
+        file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" _vctools)
+        list(APPEND _redist_roots "${_vctools}")
+    endif()
+
+    # Probe the standard VS / Build Tools locations. The layout is
+    # "<VisualStudio>/<year>/<edition>/VC/Redist/MSVC/<version>/x64/...".
+    foreach(_vs_base "$ENV{ProgramFiles}" "$ENV{ProgramW6432}"
+                     "C:/Program Files" "C:/Program Files (x86)")
+        if(_vs_base)
+            file(TO_CMAKE_PATH "${_vs_base}" _vs_base_fixed)
+            file(GLOB _found_redist
+                 "${_vs_base_fixed}/Microsoft Visual Studio/*/*/VC/Redist/MSVC"
+                 "${_vs_base_fixed}/Microsoft Visual Studio/*/VC/Redist/MSVC")
+            list(APPEND _redist_roots ${_found_redist})
+        endif()
+    endforeach()
+
+    foreach(_root ${_redist_roots})
+        if(NOT _msvc_crt_dir)
+            # The env var points at the version folder, the globs at the MSVC root.
+            file(GLOB _direct_crt "${_root}/x64/Microsoft.VC*.CRT")
+            if(NOT _direct_crt)
+                file(GLOB _versioned_crt "${_root}/*/x64/Microsoft.VC*.CRT")
+                if(_versioned_crt)
+                    list(SORT _versioned_crt)
+                    list(GET _versioned_crt -1 _direct_crt)
+                endif()
+            endif()
+            if(_direct_crt)
+                list(GET _direct_crt 0 _msvc_crt_dir)
+            endif()
+        endif()
+    endforeach()
+
+    if(_msvc_crt_dir AND EXISTS "${_msvc_crt_dir}")
+        file(GLOB MSVC_CRT_DLLS "${_msvc_crt_dir}/*.dll")
+        message(STATUS "Bundling VC++ runtime DLLs from: ${_msvc_crt_dir}")
+    else()
+        message(WARNING
+            "Could not locate the MSVC redistributable DLLs. The package will only "
+            "work on machines with the VC++ 2015-2022 Redistributable installed. "
+            "Run CMake from a 'x64 Native Tools Command Prompt' to bundle them.")
+    endif()
+
+    set(PLUGIN_RUNTIME_DLLS
+        "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.dll"
+        "${onnxruntime_SOURCE_DIR}/lib/onnxruntime_providers_shared.dll"
+        ${MSVC_CRT_DLLS})
+
+    # $<TARGET_FILE_DIR:...> resolves to the folder that holds the binary:
+    #   Standalone -> .../Release/Standalone
+    #   VST3       -> .../Release/VST3/DWT Steganography.vst3/Contents/x86_64-win
+    foreach(_format Standalone VST3)
+        if(TARGET SteganographyPlugin_${_format})
+            add_custom_command(TARGET SteganographyPlugin_${_format} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        ${PLUGIN_RUNTIME_DLLS}
+                        $<TARGET_FILE_DIR:SteganographyPlugin_${_format}>
+                COMMENT "Copying runtime DLLs next to SteganographyPlugin_${_format}"
+                VERBATIM)
+        endif()
+    endforeach()
+endif()

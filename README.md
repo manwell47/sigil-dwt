@@ -65,11 +65,16 @@ Ready-to-use binaries are compiled automatically for **Windows**, **macOS**, and
 
 1. Head to the **[Releases Page](https://github.com/manwell47/sigil-dwt/releases/tag/continuous)** in this repository.
 2. Download the ZIP file for your operating system (`SIGIL_DWT_Windows.zip`, `SIGIL_DWT_macOS.zip`, or `SIGIL_DWT_Linux.zip`).
-3. Extract the ZIP and place the `.vst3` file in your standard VST3 plugins folder:
-   - **Windows:** `C:\Program Files\Common Files\VST3`
-   - **macOS:** `/Library/Audio/Plug-Ins/VST3`
-   - **Linux:** `~/.vst3` or `/usr/lib/vst3`
-6. Alternatively, launch the standalone executable included in the ZIP to use it without a DAW.
+3. Extract the ZIP **completely** (Windows: right-click → Properties → *Unblock* → Extract All before running anything).
+4. **Windows** — copy the whole `DWT Steganography.vst3` **folder** (the one containing `Contents\x86_64-win\`) into:
+   - `C:\Program Files\Common Files\VST3`
+   
+   The resulting path must be `C:\Program Files\Common Files\VST3\DWT Steganography.vst3\Contents\x86_64-win\DWT Steganography.vst3`.
+   **Keep the `.dll` files that are inside `Contents\x86_64-win` together with the plugin** — `onnxruntime.dll`, `msvcp140.dll` and `vcruntime140*.dll` are hard dependencies: if Windows cannot find them next to the binary, the plugin simply refuses to load ("failed to load" in the DAW, or the standalone closes immediately).
+5. **macOS / Linux** — place the `.vst3` bundle in `/Library/Audio/Plug-Ins/VST3` or `~/.vst3` (`/usr/lib/vst3`).
+6. Alternatively, launch the standalone executable from the `Standalone` folder included in the ZIP (all required DLLs sit next to the `.exe`) to use it without a DAW.
+
+> **Windows requirements:** Windows 10 (1809 or newer) or Windows 11, **64-bit**. No Visual C++ Redistributable and no installer are needed — the runtime DLLs are shipped inside the ZIP. See [`INSTALL_WINDOWS.txt`](INSTALL_WINDOWS.txt:1) for details and troubleshooting.
 
 ---
 
