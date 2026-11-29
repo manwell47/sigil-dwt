@@ -80,8 +80,14 @@ Ready-to-use binaries are compiled automatically for **Windows**, **macOS**, and
 
 ## 🛠️ Build Instructions
 
-This project uses CMake and requires **Visual Studio 2022** on Windows (or equivalent on macOS). 
-The ONNX Runtime is automatically downloaded via `FetchContent`.
+This project uses CMake and requires **Visual Studio 2022** on Windows (or equivalent on macOS).
+The ONNX Runtime CPU build (v1.17.1) is downloaded automatically from **nuget.org** (`Microsoft.ML.OnnxRuntime`) via `FetchContent`, and the required runtime DLL / dylib / `.so` is copied next to each binary after the build, so the artefacts are self-contained.
+
+For offline builds, or to use a different ONNX Runtime, point CMake at an extracted SDK instead of downloading it:
+
+```bash
+cmake -B build -DONNXRUNTIME_DIR=/path/to/onnxruntime-win-x64-1.17.1
+```
 
 ```bash
 # Clone the repository

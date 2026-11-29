@@ -35,22 +35,87 @@ juce_add_plugin(SteganographyPlugin
 
 juce_generate_juce_header(SteganographyPlugin)
 
-# Include ONNX Runtime using FetchContent
+# -----------------------------------------------------------------------------
+# ONNX Runtime (CPU execution provider)
+#
+# The official ONNX Runtime GitHub release archives that this project used to
+# download (v1.17.1 onnxruntime-win/osx/linux...) now return HTTP 404, which
+# breaks the CI configure step. nuget.org still publishes the very same CPU
+# binaries in `Microsoft.ML.OnnxRuntime`, together with the C/C++ headers and
+# the import libraries, so the runtime is fetched from NuGet instead.
+#
+# Offline builds: pass -DONNXRUNTIME_DIR=<dir> pointing at an extracted SDK with
+# the layout of the official `onnxruntime-<platform>-<ver>` archive
+# (i.e. <dir>/include + <dir>/lib), and nothing is downloaded.
+# -----------------------------------------------------------------------------
 include(FetchContent)
 
+set(ONNX_VERSION "1.17.1" CACHE STRING "ONNX Runtime version fetched from nuget.org")
+
+# NuGet runtime identifier for the platform currently being built.
 if(WIN32)
-    set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v1.17.1/onnxruntime-win-x64-1.17.1.zip")
+    set(ONNX_RID "win-x64")
 elseif(APPLE)
-    set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v1.17.1/onnxruntime-osx-universal2-1.17.1.tgz")
-elseif(UNIX AND NOT APPLE)
-    set(ONNX_URL "https://github.com/microsoft/onnxruntime/releases/download/v1.17.1/onnxruntime-linux-x64-1.17.1.tgz")
+    if(CMAKE_OSX_ARCHITECTURES MATCHES "arm64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(ONNX_RID "osx-arm64")
+    else()
+        set(ONNX_RID "osx-x64")
+    endif()
+else()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+        set(ONNX_RID "linux-arm64")
+    else()
+        set(ONNX_RID "linux-x64")
+    endif()
 endif()
 
-FetchContent_Declare(
-    onnxruntime
-    URL ${ONNX_URL}
-)
-FetchContent_MakeAvailable(onnxruntime)
+if(ONNXRUNTIME_DIR)
+    message(STATUS "Using ONNX Runtime SDK from ONNXRUNTIME_DIR: ${ONNXRUNTIME_DIR}")
+    set(ORT_INCLUDE_DIR "${ONNXRUNTIME_DIR}/include")
+    set(ORT_NATIVE_DIR  "${ONNXRUNTIME_DIR}/lib")
+else()
+    set(ONNX_NUGET_URL
+        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNX_VERSION}/microsoft.ml.onnxruntime.${ONNX_VERSION}.nupkg")
+    message(STATUS "Fetching ONNX Runtime ${ONNX_VERSION} (${ONNX_RID}) from nuget.org")
+    # CMP0135 NEW: use the archive's own timestamps when extracting, which also
+    # silences the policy warning on newer CMake versions. Guarded so that the
+    # declared cmake_minimum_required() stays valid on older toolchains.
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(onnxruntime
+        URL "${ONNX_NUGET_URL}"
+    )
+    FetchContent_MakeAvailable(onnxruntime)
+    set(ORT_INCLUDE_DIR "${onnxruntime_SOURCE_DIR}/build/native/include")
+    set(ORT_NATIVE_DIR  "${onnxruntime_SOURCE_DIR}/runtimes/${ONNX_RID}/native")
+endif()
+
+if(WIN32)
+    set(ORT_LINK_LIB "${ORT_NATIVE_DIR}/onnxruntime.lib")
+    # Imported at load time, therefore they must sit next to the binary.
+    set(ORT_RUNTIME_LIBS
+        "${ORT_NATIVE_DIR}/onnxruntime.dll"
+        "${ORT_NATIVE_DIR}/onnxruntime_providers_shared.dll")
+    set(ORT_RUNTIME_FILENAME "onnxruntime.dll")
+elseif(APPLE)
+    set(ORT_LINK_LIB "${ORT_NATIVE_DIR}/libonnxruntime.dylib")
+    # LC_ID_DYLIB is "@rpath/libonnxruntime.<ver>.dylib", so the deployed copy
+    # has to keep that exact file name for the dyld loader to resolve it.
+    set(ORT_RUNTIME_LIBS "${ORT_NATIVE_DIR}/libonnxruntime.dylib")
+    set(ORT_RUNTIME_FILENAME "libonnxruntime.${ONNX_VERSION}.dylib")
+else()
+    set(ORT_LINK_LIB "${ORT_NATIVE_DIR}/libonnxruntime.so")
+    # Same for the ELF SONAME: "libonnxruntime.so.<ver>".
+    set(ORT_RUNTIME_LIBS "${ORT_NATIVE_DIR}/libonnxruntime.so")
+    set(ORT_RUNTIME_FILENAME "libonnxruntime.so.${ONNX_VERSION}")
+endif()
+
+if(NOT EXISTS "${ORT_LINK_LIB}")
+    message(FATAL_ERROR
+        "ONNX Runtime library not found at '${ORT_LINK_LIB}'. "
+        "Check ONNX_VERSION / ONNX_RID, or set ONNXRUNTIME_DIR to an extracted SDK.")
+endif()
 
 # We will include wavelib source directly since it's C code
 # Let's add the subdirectories for our own source code
@@ -77,20 +142,14 @@ target_link_libraries(SteganographyPlugin
         juce::juce_gui_extra
 )
 
-# ONNX Runtime platform-specific linking
-if(WIN32)
-    target_link_libraries(SteganographyPlugin PRIVATE ${onnxruntime_SOURCE_DIR}/lib/onnxruntime.lib)
-elseif(APPLE)
-    target_link_libraries(SteganographyPlugin PRIVATE ${onnxruntime_SOURCE_DIR}/lib/libonnxruntime.dylib)
-elseif(UNIX AND NOT APPLE)
-    target_link_libraries(SteganographyPlugin PRIVATE ${onnxruntime_SOURCE_DIR}/lib/libonnxruntime.so)
-endif()
+# ONNX Runtime platform-specific linking (import lib on Windows, shared lib elsewhere)
+target_link_libraries(SteganographyPlugin PRIVATE "${ORT_LINK_LIB}")
 
 target_include_directories(SteganographyPlugin
     PRIVATE
         Source
         wavelib/header
-        ${onnxruntime_SOURCE_DIR}/include
+        "${ORT_INCLUDE_DIR}"
 )
 
 # Add juce_add_binary_data later when we have the onnx model
@@ -162,8 +221,7 @@ if(WIN32)
     endif()
 
     set(PLUGIN_RUNTIME_DLLS
-        "${onnxruntime_SOURCE_DIR}/lib/onnxruntime.dll"
-        "${onnxruntime_SOURCE_DIR}/lib/onnxruntime_providers_shared.dll"
+        ${ORT_RUNTIME_LIBS}
         ${MSVC_CRT_DLLS})
 
     # $<TARGET_FILE_DIR:...> resolves to the folder that holds the binary:
@@ -176,6 +234,38 @@ if(WIN32)
                         ${PLUGIN_RUNTIME_DLLS}
                         $<TARGET_FILE_DIR:SteganographyPlugin_${_format}>
                 COMMENT "Copying runtime DLLs next to SteganographyPlugin_${_format}"
+                VERBATIM)
+        endif()
+    endforeach()
+endif()
+
+# -----------------------------------------------------------------------------
+# macOS / Linux deployment
+#
+# Same reasoning as on Windows: the binary is linked against libonnxruntime,
+# whose recorded install name / SONAME includes the version number. Copying it
+# next to the binary under that exact name plus a loader-relative rpath
+# (@loader_path on macOS - $ORIGIN on Linux - both point at the directory of
+# the binary itself, which also works when a DAW dlopen()s the plugin) makes
+# the artefacts relocatable instead of depending on the build machine.
+# -----------------------------------------------------------------------------
+if(NOT WIN32)
+    if(APPLE)
+        set(_ort_rpath "@loader_path")
+    else()
+        set(_ort_rpath "$ORIGIN")
+    endif()
+
+    foreach(_format Standalone VST3)
+        if(TARGET SteganographyPlugin_${_format})
+            set_property(TARGET SteganographyPlugin_${_format}
+                         APPEND PROPERTY BUILD_RPATH "${_ort_rpath}")
+
+            add_custom_command(TARGET SteganographyPlugin_${_format} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        ${ORT_RUNTIME_LIBS}
+                        "$<TARGET_FILE_DIR:SteganographyPlugin_${_format}>/${ORT_RUNTIME_FILENAME}"
+                COMMENT "Copying ONNX Runtime library next to SteganographyPlugin_${_format}"
                 VERBATIM)
         endif()
     endforeach()

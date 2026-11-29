@@ -87,6 +87,35 @@ jobs:
         name: SIGIL_DWT_Windows
         path: dist/Windows
 
+    - name: Verify macOS/Linux Bundle
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        artefacts="build/SteganographyPlugin_artefacts/Release"
+        fail=0
+
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          app="$artefacts/Standalone/DWT Steganography.app/Contents/MacOS"
+          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/MacOS"
+        else
+          app="$artefacts/Standalone"
+          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/x86_64-linux"
+        fi
+
+        # The binaries import libonnxruntime at load time; without it next to
+        # them the artefacts cannot be loaded at all on a user machine.
+        for dir in "$app" "$vst3"; do
+          if ! ls "$dir"/libonnxruntime.* > /dev/null 2>&1; then
+            echo "::error::libonnxruntime is missing from $dir"
+            fail=1
+          fi
+        done
+
+        if [ $fail -eq 0 ]; then
+          echo "ONNX Runtime library bundled correctly in both artefacts"
+        fi
+        exit $fail
+
     - name: Archive macOS Artifacts
       if: runner.os == 'macOS'
       uses: actions/upload-artifact@v4
@@ -102,7 +131,7 @@ jobs:
       with:
         name: SIGIL_DWT_Linux
         path: |
-          build/SteganographyPlugin_artefacts/Release/Standalone/DWT Steganography
+          build/SteganographyPlugin_artefacts/Release/Standalone
           build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
   release:
     name: Publish Release
