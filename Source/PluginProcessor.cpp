@@ -51,15 +51,11 @@ void SteganographyProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 {
     // Initialize DSP Modules
     maxBlockSize = samplesPerBlock;
-    waveletProcessor.prepareToPlay(sampleRate, envelopeWindowSize, getTotalNumOutputChannels());
-    
-    // Allocate here so that the audio thread never has to
-    approxBuffer.setSize(getTotalNumOutputChannels(), envelopeWindowSize / 2);
-    detailBuffer.setSize(getTotalNumOutputChannels(), envelopeWindowSize / 2);
-    envelopeWindow.setSize(getTotalNumOutputChannels(), envelopeWindowSize);
-    envelopeWindow.clear();
+    envelopeFilter.prepare(sampleRate, getTotalNumOutputChannels());
+    envelopeWindowSize = 512 * juce::jmax(1, juce::roundToInt(sampleRate / 48000.0));
     envelopePosition = 0;
-    envelopeStart = envelopeEnd = measureEnvelope(); // That of silence
+    envelopeSum = 0.0f;
+    envelopeStart = envelopeEnd = envelopeFloor;
     
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
@@ -131,13 +127,8 @@ void SteganographyProcessor::processChunk (juce::AudioBuffer<float>& buffer)
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
-    // The DWT only analyses (envelope tracking): we DO NOT run processIDWT here.
-    // By keeping the original `buffer` untouched, we guarantee 100% bit-perfect audio transparency 
-    // for the dry signal.
-    
-    // Image Injection (Full Sample Rate)
-    // Synthesize the image at the native sample rate and add directly to the final buffer.
-    // This entirely bypasses the Db4 aliasing issue.
+    // The dry signal is only analysed (envelope) and never filtered: the image is synthesised
+    // at the native sample rate and added on top.
     const int numSamples = buffer.getNumSamples();
     const bool audible = synthesise(wetBuffer.data(), numSamples);
     
@@ -179,29 +170,58 @@ void SteganographyProcessor::processChunk (juce::AudioBuffer<float>& buffer)
     }
 }
 
-float SteganographyProcessor::measureEnvelope()
+void BandFilter::setBand(const steganography::SynthesisBand& newBand)
 {
-    waveletProcessor.processDWT(envelopeWindow, approxBuffer, detailBuffer);
+    if (newBand == band)
+        return;
+    band = newBand;
     
-    float detailEnergy = 0.0f;
-    const int numChannels = detailBuffer.getNumChannels(), numSamples = detailBuffer.getNumSamples();
-    for (int ch = 0; ch < numChannels; ++ch)
+    // A little wider than the band, which leaves its edges less than 1 dB down
+    const double cutoffs[] = { 0.95 * band.low, juce::jmin(1.05 * band.top, steganography::SynthesisBand::maxFrequencyRatio * sampleRate) };
+    for (size_t i = 0; i < sections.size(); ++i)
     {
-        const auto* detail = detailBuffer.getReadPointer(ch);
-        for (int i = 0; i < numSamples; ++i)
-            detailEnergy += std::abs(detail[i]);
+        const double g = std::tan(juce::MathConstants<double>::pi * cutoffs[i / sectionsPerSide] / sampleRate);
+        const double angle = juce::MathConstants<double>::pi * (double)(2 * (i % sectionsPerSide) + 1) / (4.0 * sectionsPerSide);
+        const double damping = 2.0 * std::cos(angle); // 1 / Q
+        sections[i] = { (float)g, (float)(g + damping), (float)(1.0 / (1.0 + g * (g + damping))) };
     }
-    return detailEnergy / (float)juce::jmax(1, numChannels * numSamples) + 0.05f; // floor
+}
+
+float BandFilter::sumOfMagnitudes(int channel, const float* input, int numSamples)
+{
+    auto state = states[(size_t)channel]; // Local copy: lets the compiler keep it in registers
+    float sum = 0.0f;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        float x = input[i];
+        for (size_t k = 0; k < sections.size(); ++k)
+        {
+            const auto& section = sections[k];
+            auto& [s1, s2] = state[k];
+            const float high = (x - s1 * section.feedback - s2) * section.scale;
+            const float middle = high * section.g + s1;
+            const float low = middle * section.g + s2;
+            s1 = high * section.g + middle;
+            s2 = middle * section.g + low;
+            x = k < sectionsPerSide ? high : low;
+        }
+        sum += std::abs(x);
+    }
+    states[(size_t)channel] = state;
+    return sum;
 }
 
 void SteganographyProcessor::applyEnvelope (const juce::AudioBuffer<float>& input, float* wet)
 {
-    const int numSamples = input.getNumSamples();
+    const int numSamples = input.getNumSamples(), numChannels = getTotalNumOutputChannels();
     for (int done = 0; done < numSamples;)
     {
+        if (envelopePosition == 0)
+            envelopeFilter.setBand(steganography::SynthesisBand::forTarget(treeState.getRawParameterValue("targetFreq")->load(), getSampleRate()));
+        
         const int run = juce::jmin(numSamples - done, envelopeWindowSize - envelopePosition);
-        for (int ch = 0; ch < envelopeWindow.getNumChannels(); ++ch)
-            envelopeWindow.copyFrom(ch, envelopePosition, input, ch, done, run);
+        for (int ch = 0; ch < numChannels; ++ch)
+            envelopeSum += envelopeFilter.sumOfMagnitudes(ch, input.getReadPointer(ch, done), run);
         
         const float slope = (envelopeEnd - envelopeStart) / (float)envelopeWindowSize;
         for (int i = 0; i < run; ++i)
@@ -211,9 +231,16 @@ void SteganographyProcessor::applyEnvelope (const juce::AudioBuffer<float>& inpu
         envelopePosition += run;
         if (envelopePosition == envelopeWindowSize)
         {
-            envelopePosition = 0;
+            // A NaN or an infinity from the host would stay in the filter for ever
+            if (!std::isfinite(envelopeSum))
+            {
+                envelopeFilter.reset();
+                envelopeSum = 0.0f;
+            }
             envelopeStart = envelopeEnd;
-            envelopeEnd = measureEnvelope();
+            envelopeEnd = envelopeFloor + envelopeGain * envelopeSum / (float)juce::jmax(1, numChannels * envelopeWindowSize);
+            envelopePosition = 0;
+            envelopeSum = 0.0f;
         }
     }
 }

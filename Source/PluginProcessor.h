@@ -1,9 +1,41 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include "WaveletProcessor.h"
 #include "LockFreeBridge.h"
 #include "OscillatorBank.h"
+
+/**
+ * Butterworth band pass around the watermark, 48 dB per octave on each side. Only measures: the
+ * audio never goes through it. State variable sections, so that moving the band does not click.
+ */
+class BandFilter
+{
+public:
+    void prepare(double newSampleRate, int numChannels)
+    {
+        sampleRate = newSampleRate;
+        states.assign((size_t)numChannels, {});
+        band = {};
+    }
+
+    void setBand(const steganography::SynthesisBand& newBand);
+
+    void reset() { std::fill(states.begin(), states.end(), ChannelStates {}); }
+
+    /** Sum of the absolute values of the filtered samples. */
+    float sumOfMagnitudes(int channel, const float* input, int numSamples);
+
+private:
+    static constexpr int sectionsPerSide = 4;
+    struct Section { float g, feedback, scale; };
+    struct State { float s1 = 0.0f, s2 = 0.0f; };
+
+    std::array<Section, sectionsPerSide * 2> sections {}; // High pass first, then low pass
+    using ChannelStates = std::array<State, sectionsPerSide * 2>;
+    std::vector<ChannelStates> states;
+    steganography::SynthesisBand band;
+    double sampleRate = 44100.0;
+};
 
 class SteganographyProcessor  : public juce::AudioProcessor
 {
@@ -66,20 +98,17 @@ private:
     void processChunk (juce::AudioBuffer<float>& buffer);
     int maxBlockSize = 0;
 
-    steganography::WaveletProcessor waveletProcessor;
-    
-    // DSP Buffers
-    juce::AudioBuffer<float> approxBuffer;
-    juce::AudioBuffer<float> detailBuffer;
-    
-    // Envelope of the high frequencies. Measured in fixed windows, whatever the block size, and
-    // interpolated: the value of one window is reached at the end of the next one.
-    static constexpr int envelopeWindowSize = 512;
+    // Level of the music in the band of the watermark. Measured in fixed windows of about 11 ms,
+    // whatever the block size, and interpolated: the value of one window is reached at the end of
+    // the next one.
+    static constexpr float envelopeFloor = 0.02f; // Level of the watermark in silence
+    static constexpr float envelopeGain = 4.0f * juce::MathConstants<float>::sqrt2; // Applied to the mean absolute value
     void applyEnvelope (const juce::AudioBuffer<float>& input, float* wet);
-    float measureEnvelope();
-    juce::AudioBuffer<float> envelopeWindow;
+    BandFilter envelopeFilter;
+    int envelopeWindowSize = 512;
     int envelopePosition = 0;
-    float envelopeStart = 0.0f, envelopeEnd = 0.0f;
+    float envelopeSum = 0.0f;
+    float envelopeStart = envelopeFloor, envelopeEnd = envelopeFloor;
     
     // Limiter removed for 100% audio transparency
     

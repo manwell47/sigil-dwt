@@ -13,7 +13,21 @@ public:
     void resized() override;
     void timerCallback() override;
 
+    // The watermark is far too quiet to be seen at its real level, so by default it is drawn louder
+    juce::TextButton boostButton;
+    float getWatermarkGain() const { return boostButton.getToggleState() ? 30.0f : 1.0f; }
+    
+    // Real RMS level in dBFS over the last half second, whatever the view shows
+    float getWatermarkLevel() const { return watermarkLevel; }
+
 private:
+    void updateBoostLabel();
+    void measureLevel(float wet);
+    static constexpr float silentLevel = -120.0f;
+    float watermarkLevel = silentLevel;
+    double levelSum = 0.0;
+    int levelCount = 0;
+    
     void drawNextLineOfSpectrogram();
     juce::Colour getDryColor(float amplitude) const;
     juce::Colour getWetColor(float amplitude) const;

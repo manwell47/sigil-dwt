@@ -1,6 +1,15 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "OfflineRenderer.h"
+#include "WatermarkDetector.h"
+
+static steganography::RenderParameters getCurrentParameters(SteganographyProcessor& p)
+{
+    return { p.treeState.getRawParameterValue("targetFreq")->load(),
+             p.treeState.getRawParameterValue("intensity")->load(),
+             p.treeState.getRawParameterValue("duration")->load(),
+             p.treeState.getRawParameterValue("blanking")->load() };
+}
 
 // Works on copies of the settings, so it never touches the live processor.
 class OfflineRenderThread : public juce::ThreadWithProgressWindow
@@ -8,12 +17,8 @@ class OfflineRenderThread : public juce::ThreadWithProgressWindow
 public:
     OfflineRenderThread(SteganographyProcessor& p, const juce::File& in, const juce::File& out, std::function<void()> finished)
         : juce::ThreadWithProgressWindow("Rendering Offline...", true, true),
-          inFile(in), outFile(out), mask(p.getMaskCopy()), onFinished(std::move(finished))
+          inFile(in), outFile(out), parameters(getCurrentParameters(p)), mask(p.getMaskCopy()), onFinished(std::move(finished))
     {
-        parameters.targetFreq = p.treeState.getRawParameterValue("targetFreq")->load();
-        parameters.intensity  = p.treeState.getRawParameterValue("intensity")->load();
-        parameters.duration   = p.treeState.getRawParameterValue("duration")->load();
-        parameters.blanking   = p.treeState.getRawParameterValue("blanking")->load();
     }
 
     ~OfflineRenderThread() override
@@ -54,6 +59,57 @@ private:
     juce::Result result = juce::Result::fail("The render did not finish.");
 };
 
+// Works on copies too.
+class DetectionThread : public juce::ThreadWithProgressWindow
+{
+public:
+    DetectionThread(SteganographyProcessor& p, const juce::File& f, std::function<void()> finished)
+        : juce::ThreadWithProgressWindow("Looking for the watermark...", true, true),
+          file(f), parameters(getCurrentParameters(p)), mask(p.getMaskCopy()), onFinished(std::move(finished))
+    {
+    }
+
+    ~DetectionThread() override
+    {
+        stopThread(10000); // Before the members used by run() go away
+    }
+
+    void run() override
+    {
+        setProgress(-1.0);
+        setStatusMessage(file.getFileName());
+        result = steganography::detectWatermarkInFile(file, mask, parameters, detection,
+            [this](double progress) { setProgress(progress); },
+            [this] { return threadShouldExit(); });
+    }
+
+    void threadComplete(bool userPressedCancel) override
+    {
+        const auto score = "Score: " + juce::String(detection.score, 2) + " (threshold: " + juce::String(steganography::DetectionResult::threshold, 2) + ")\n\n";
+        if (result.wasOk() && detection.isDetected())
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "Watermark found",
+                score + "The spectrogram matches the current image and settings. First full image at "
+                      + juce::String(detection.offset, 2) + " s.\n\nThis is a similarity measure, not legal proof.");
+        else if (result.wasOk())
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "Inconclusive",
+                score + "This does not mean that there is no watermark: lossy formats can erase it, and the image, "
+                        "frequency, length and blanking must be the same as when the file was rendered.");
+        else if (!userPressedCancel)
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Detection failed", result.getErrorMessage());
+
+        const auto finished = onFinished;
+        finished(); // Deletes this object
+    }
+
+private:
+    juce::File file;
+    steganography::RenderParameters parameters;
+    std::vector<float> mask;
+    std::function<void()> onFinished;
+    steganography::DetectionResult detection;
+    juce::Result result = juce::Result::fail("The detection did not finish.");
+};
+
 //==============================================================================
 ManualOverlay::ManualOverlay()
 {
@@ -73,23 +129,33 @@ ManualOverlay::ManualOverlay()
     
     juce::String manualContent = 
         "DWT STEGANOGRAPHY - PRO MANUAL\n\n"
-        "Welcome to the cutting-edge fusion of Discrete Wavelet Transforms (Daubechies 4) and dual Sobel contour extraction.\n\n"
+        "Draws the contours of an image in the spectrum of the audio, as a bank of quiet high-frequency sines that follows the level of the music.\n\n"
         "1. INGESTION:\n"
         "   Drag and drop any JPG or transparent PNG into the left canvas.\n\n"
         "2. PROCESSING:\n"
         "   The Dual Sobel filter analyzes Luminance & Alpha channels to extract high-precision contours, "
         "   preserving the topology of complex typography and images perfectly.\n\n"
         "3. CONTROLS:\n"
-        "   - INTENSITY: Drives the amplitude of the injected oscillators. Higher intensity creates denser visuals but adds audible noise.\n"
-        "   - FREQ (Hz): The ceiling frequency of the image in the spectrum. Keep between 16kHz - 22kHz for stealth.\n"
+        "   - INTENSITY: Level of the image. The higher, the clearer the image and the more audible the noise.\n"
+        "   - FREQ (Hz): The lowest frequency of the image, which takes up to 5 kHz above it. If the sample rate leaves no room, the band is narrowed or lowered and the spectrogram says so.\n"
         "   - LENGTH (s): The duration of one complete image cycle.\n"
         "   - BLANKING (s): Silence between cycles to separate images.\n\n"
-        "4. ROUTING:\n"
+        "4. VIEW:\n"
+        "   The spectrogram draws the watermark 30 times (+30 dB) louder than it is, unless you switch it to its real level. "
+        "The figure in dBFS is always the real one.\n\n"
+        "5. DETECTION (standalone only):\n"
+        "   Looks for the current image, with the current settings, in an audio file. It gives a similarity score, not legal proof, "
+        "and a low score is inconclusive: MP3, AAC or Opus can erase the watermark.\n\n"
+        "6. ROUTING:\n"
         "   For best results, use a spectrum analyzer downstream (like FabFilter Pro-Q3) with high resolution and tilt set to 0.0dB/oct.\n\n"
         "==========================================================\n"
         "LEGAL LICENSES & ATTRIBUTIONS\n"
         "==========================================================\n\n"
-        "Built with the JUCE framework (juce.com).\n";
+        "Copyright (C) 2026 Manu Amigo.\n"
+        "Free software under the GNU Affero General Public License, version 3 (AGPLv3). It comes with ABSOLUTELY NO WARRANTY.\n"
+        "Source code and full license: https://github.com/manwell47/sigil-dwt\n\n"
+        "Built with the JUCE framework (juce.com), used under the AGPLv3.\n"
+        "VST is a registered trademark of Steinberg Media Technologies GmbH.\n";
 
     manualText.setFont(juce::Font("Inter", 15.0f, juce::Font::plain));
     manualText.setColour(juce::TextEditor::textColourId, juce::Colours::lightgrey);
@@ -135,7 +201,13 @@ void CanvasComponent::paint(juce::Graphics& g)
 
     // Draw the generated mask if available, else draw the loaded image
     const auto mask = processor.getMaskCopy();
-    if (mask.size() == 320 * 320)
+    if (mask.size() == 320 * 320 && std::none_of(mask.begin(), mask.end(), [](float level) { return level > 0.05f; }))
+    {
+        g.setColour(juce::Colours::orange);
+        g.setFont(14.0f);
+        g.drawFittedText("This image has no contours: there is nothing to draw in the spectrum.", getLocalBounds().reduced(20), juce::Justification::centred, 3);
+    }
+    else if (mask.size() == 320 * 320)
     {
         // Instead of drawing the raw image, we draw the 320x320 mask with our custom gradient
         juce::Image maskImage(juce::Image::ARGB, 320, 320, true);
@@ -211,6 +283,16 @@ void CanvasComponent::paint(juce::Graphics& g)
         g.drawText("EXTRACTING MASK...", 0, (int)cy - 10, getWidth(), 20, juce::Justification::centred, false);
     }
     
+    if (message.isNotEmpty())
+    {
+        auto area = getLocalBounds().reduced(10).removeFromBottom(40);
+        g.setColour(juce::Colours::black.withAlpha(0.8f));
+        g.fillRect(area);
+        g.setColour(juce::Colours::orange);
+        g.setFont(14.0f);
+        g.drawFittedText(message, area.reduced(5, 0), juce::Justification::centred, 2);
+    }
+    
     // Drag & Drop Border
     if (isDragActive)
     {
@@ -267,27 +349,34 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
     
     fileChooser->launchAsync(chooserFlags, [this](const juce::FileChooser& fc) {
         auto file = fc.getResult();
-        if (file.existsAsFile())
-        {
-            auto img = juce::ImageFileFormat::loadFrom(file);
-            if (img.isValid())
-            {
-                currentImage = img;
-                repaint();
-                threadPool.addJob(new MaskJob(processor, currentImage.createCopy()), true);
-            }
-        }
+        if (file != juce::File())
+            loadImage(file);
     });
+}
+
+bool CanvasComponent::loadImage(const juce::File& file)
+{
+    const bool isSupported = file.hasFileExtension("png;jpg;jpeg");
+    const auto image = isSupported ? juce::ImageFileFormat::loadFrom(file) : juce::Image();
+    if (image.isValid())
+    {
+        message.clear();
+        currentImage = image;
+        // Extract the mask on a worker thread to prevent Audio/UI blocking
+        threadPool.addJob(new MaskJob(processor, currentImage.createCopy()), true);
+    }
+    else
+    {
+        message = isSupported ? "Could not read " + file.getFileName() + ": it is damaged or not really an image."
+                              : file.getFileName() + " is not a PNG or JPG image.";
+    }
+    repaint();
+    return image.isValid();
 }
 
 bool CanvasComponent::isInterestedInFileDrag(const juce::StringArray& files)
 {
-    for (auto file : files)
-    {
-        if (file.endsWithIgnoreCase(".png") || file.endsWithIgnoreCase(".jpg") || file.endsWithIgnoreCase(".jpeg"))
-            return true;
-    }
-    return false;
+    return !files.isEmpty(); // Unsupported files get a message
 }
 
 void CanvasComponent::fileDragEnter(const juce::StringArray& files, int x, int y)
@@ -308,22 +397,9 @@ void CanvasComponent::filesDropped(const juce::StringArray& files, int x, int y)
 {
     juce::ignoreUnused(x, y);
     isDragActive = false;
-    for (auto file : files)
-    {
-        if (file.endsWithIgnoreCase(".png") || file.endsWithIgnoreCase(".jpg") || file.endsWithIgnoreCase(".jpeg"))
-        {
-            auto img = juce::ImageFileFormat::loadFrom(juce::File(file));
-            if (img.isValid())
-            {
-                currentImage = img;
-                repaint();
-                
-                // Extract the mask on a worker thread to prevent Audio/UI blocking
-                threadPool.addJob(new MaskJob(processor, currentImage.createCopy()), true);
-                break;
-            }
-        }
-    }
+    for (const auto& file : files)
+        if (loadImage(juce::File(file)))
+            break;
 }
 
 //==============================================================================
@@ -338,6 +414,8 @@ SteganographyEditor::SteganographyEditor (SteganographyProcessor& p)
     {
         addAndMakeVisible(offlineRenderButton);
         offlineRenderButton.onClick = [this]() { startOfflineRender(); };
+        addAndMakeVisible(detectButton);
+        detectButton.onClick = [this]() { startDetection(); };
     }
 
     setLookAndFeel(&premiumLookAndFeel);
@@ -441,6 +519,8 @@ void SteganographyEditor::resized()
     if (audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
     {
         offlineRenderButton.setBounds(bottomArea.removeFromLeft(150));
+        bottomArea.removeFromLeft(10);
+        detectButton.setBounds(bottomArea.removeFromLeft(150));
     }
     
     area.removeFromBottom(10);
@@ -502,6 +582,29 @@ void SteganographyEditor::startOfflineRender()
                     offlineRender->launchThread();
                 }
             });
+        }
+    });
+}
+
+void SteganographyEditor::startDetection()
+{
+    if (!audioProcessor.hasValidMask.load())
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "No image yet", "Load the image to look for, and set the same frequency, length and blanking as when the file was rendered.");
+        return;
+    }
+
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    fileChooser = std::make_unique<juce::FileChooser>("Select the audio file to analyse...",
+                                                      juce::File::getSpecialLocation(juce::File::userHomeDirectory),
+                                                      formats.getWildcardForAllFormats());
+    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this](const juce::FileChooser& fc) {
+        const auto file = fc.getResult();
+        if (file.existsAsFile())
+        {
+            detection = std::make_unique<DetectionThread>(audioProcessor, file, [this] { detection.reset(); });
+            detection->launchThread();
         }
     });
 }

@@ -89,8 +89,11 @@ foreach(_test
         block_sizes oversized_block six_channel_block
         six_channel_file export_twice cancel_keeps_file errors_keep_files no_initial_sweep
         state_round_trip state_corrupt
-        dwt_reconstruction transparency
+        transparency
         band_below_nyquist legibility block_invariance envelope_residue without_image
+        envelope_band envelope_rejection silence_level bad_samples
+        spectrogram_view image_messages standalone_tools
+        detector_finds detector_offset detector_resampled detector_no_false_positives detector_file
         oscillator_accuracy oscillator_glide
         bridge_order edge_mask edge_mask_time)
     add_test(NAME ${_test} COMMAND SigilTests ${_test})

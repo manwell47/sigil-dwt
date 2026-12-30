@@ -15,7 +15,29 @@ SpectrogramComponent::SpectrogramComponent(SteganographyProcessor& p)
 {
     setOpaque(true);
     spectrogramImage.clear(spectrogramImage.getBounds(), juce::Colour(0xff121212));
+    boostButton.setClickingTogglesState(true);
+    boostButton.setToggleState(true, juce::dontSendNotification);
+    boostButton.onClick = [this] { updateBoostLabel(); };
+    addAndMakeVisible(boostButton);
+    updateBoostLabel();
     startTimerHz(60); 
+}
+
+void SpectrogramComponent::updateBoostLabel()
+{
+    boostButton.setButtonText(boostButton.getToggleState() ? "Watermark view: boosted x30 (+30 dB)" : "Watermark view: real level");
+}
+
+void SpectrogramComponent::measureLevel(float wet)
+{
+    levelSum += (double)wet * wet;
+    if (++levelCount >= juce::jmax(1.0, 0.5 * processor.getSampleRate()))
+    {
+        watermarkLevel = juce::Decibels::gainToDecibels((float)std::sqrt(levelSum / levelCount), silentLevel);
+        levelSum = 0.0;
+        levelCount = 0;
+        repaint();
+    }
 }
 
 SpectrogramComponent::~SpectrogramComponent()
@@ -103,6 +125,10 @@ void SpectrogramComponent::paint(juce::Graphics& g)
                    70, (int)yBot + 2, juce::jmax(0, compW - 75), 15, juce::Justification::topLeft, true);
     }
     
+    g.setColour(juce::Colours::white);
+    g.drawText("Watermark: " + (watermarkLevel > silentLevel ? juce::String(watermarkLevel, 1) + " dBFS RMS" : juce::String("silent")),
+               240, compH - 45, juce::jmax(0, compW - 245), 20, juce::Justification::centredRight, true);
+    
     // Draw Time Scale on X-axis
     if (samplesPerColumn > 0)
     {
@@ -138,6 +164,7 @@ void SpectrogramComponent::paint(juce::Graphics& g)
 
 void SpectrogramComponent::resized()
 {
+    boostButton.setBounds(5, getHeight() - 45, 230, 20); // Away from the band and from both scales
 }
 
 void SpectrogramComponent::timerCallback()
@@ -179,6 +206,7 @@ void SpectrogramComponent::timerCallback()
             float dry = processor.spectrogramData[(size_t)(start + i)];
             float wet = processor.spectrogramData[(size_t)(start + i + 1)];
             
+            measureLevel(wet);
             audioHistory[(size_t)historyIndex] = dry;
             audioHistory[(size_t)(historyIndex + 1)] = wet;
             historyIndex = (historyIndex + 2) % 65536;
@@ -224,6 +252,7 @@ void SpectrogramComponent::drawNextLineOfSpectrogram()
     float sampleRate = processor.getSampleRate();
     if (sampleRate <= 0) sampleRate = 44100.0f;
     
+    const float watermarkGain = getWatermarkGain();
     float maxDisplayedFreq = 24000.0f;
     float binResolution = sampleRate / fftSize;
     
@@ -248,7 +277,7 @@ void SpectrogramComponent::drawNextLineOfSpectrogram()
         
         // Convert to Decibels
         float normDry = magDry / (fftSize / 2.0f);
-        float normWet = (magWet * 30.0f) / (fftSize / 2.0f); // Boost Wet for visibility
+        float normWet = (magWet * watermarkGain) / (fftSize / 2.0f);
         
         float dbDry = 20.0f * std::log10(normDry + 1e-6f);
         float dbWet = 20.0f * std::log10(normWet + 1e-6f);

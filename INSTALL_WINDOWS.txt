@@ -9,6 +9,8 @@ Requirements
 
 What is inside the ZIP
 ----------------------
+LICENSE                              <- GNU AGPLv3 (plain text)
+
 Standalone\
     DWT Steganography.exe            <- standalone application
 
@@ -41,3 +43,11 @@ Troubleshooting
     partial extraction are common causes).
   * Right-click the ZIP -> Properties -> tick "Unblock" before extracting if
     Windows SmartScreen flagged the download.
+
+License
+-------
+Copyright (C) 2026 Manu Amigo.
+Free software under the GNU Affero General Public License, version 3 (AGPLv3),
+with ABSOLUTELY NO WARRANTY. It uses the JUCE 9 framework under the AGPLv3.
+The full text is in the LICENSE file. Source code:
+https://github.com/manwell47/sigil-dwt

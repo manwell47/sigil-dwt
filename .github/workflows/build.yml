@@ -69,7 +69,7 @@ jobs:
         New-Item -ItemType Directory -Force -Path "$out/VST3" | Out-Null
         Copy-Item "$artefacts/VST3/DWT Steganography.vst3" "$out/VST3" -Recurse -Force
 
-        Copy-Item "INSTALL_WINDOWS.txt" "$out" -Force
+        Copy-Item "INSTALL_WINDOWS.txt", "LICENSE" "$out" -Force
 
         Get-ChildItem -Recurse "$out" | Select-Object FullName, Length | Format-Table -AutoSize
 
@@ -80,12 +80,18 @@ jobs:
         name: SIGIL_DWT_Windows
         path: dist/Windows
 
+    # Next to the binaries: a path outside their folder would change the layout of the ZIP.
+    - name: Stage License
+      if: runner.os != 'Windows'
+      run: cp LICENSE build/SteganographyPlugin_artefacts/Release/
+
     - name: Archive macOS Artifacts
       if: runner.os == 'macOS'
       uses: actions/upload-artifact@v4
       with:
         name: SIGIL_DWT_macOS
         path: |
+          build/SteganographyPlugin_artefacts/Release/LICENSE
           build/SteganographyPlugin_artefacts/Release/Standalone/DWT Steganography.app
           build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
 
@@ -95,6 +101,7 @@ jobs:
       with:
         name: SIGIL_DWT_Linux
         path: |
+          build/SteganographyPlugin_artefacts/Release/LICENSE
           build/SteganographyPlugin_artefacts/Release/Standalone
           build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
   release:

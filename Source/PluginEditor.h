@@ -67,7 +67,13 @@ public:
     void fileDragExit(const juce::StringArray& files) override;
     void filesDropped(const juce::StringArray& files, int x, int y) override;
 
+    // Why the last file was not loaded. Empty if it was.
+    const juce::String& getMessage() const { return message; }
+
 private:
+    bool loadImage(const juce::File& file);
+    juce::String message;
+    
     SteganographyProcessor& processor;
     juce::Image currentImage;
     juce::ThreadPool threadPool;
@@ -120,6 +126,8 @@ private:
     juce::TextButton offlineRenderButton{"Offline Render..."};
     std::unique_ptr<juce::FileChooser> fileChooser;
     std::unique_ptr<juce::ThreadWithProgressWindow> offlineRender;
+    juce::TextButton detectButton{"Detect Watermark..."};
+    std::unique_ptr<juce::ThreadWithProgressWindow> detection;
     
     juce::DropShadowEffect shadowEffect;
     
@@ -128,6 +136,7 @@ private:
     ManualOverlay manualOverlay;
     
     void startOfflineRender();
+    void startDetection();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SteganographyEditor)
 };

@@ -6,7 +6,9 @@
 #include <thread>
 #include "EdgeMask.h"
 #include "OfflineRenderer.h"
+#include "PluginEditor.h"
 #include "PluginProcessor.h"
+#include "WatermarkDetector.h"
 
 namespace
 {
@@ -562,36 +564,6 @@ Test stateCorrupt("state_corrupt", [](Test& t)
     }
 });
 
-Test dwtReconstruction("dwt_reconstruction", [](Test& t)
-{
-    constexpr int blockSize = 512, total = 48128, delay = 7;
-    const auto input = makeNoise(1, total);
-    Buffer output(1, total), approx, detail, reconstructed;
-    steganography::WaveletProcessor wavelet;
-    wavelet.prepareToPlay(sampleRate, blockSize, 1);
-    for (int start = 0; start < total; start += blockSize)
-    {
-        Buffer block(1, blockSize);
-        block.copyFrom(0, 0, input, 0, start, blockSize);
-        wavelet.processDWT(block, approx, detail);
-        wavelet.processIDWT(approx, detail, reconstructed);
-        output.copyFrom(0, start, reconstructed, 0, 0, blockSize);
-    }
-
-    double signal = 0.0, cross = 0.0, error = 0.0;
-    for (int i = delay; i < total; ++i)
-    {
-        const double x = input.getSample(0, i - delay), y = output.getSample(0, i);
-        signal += x * x;
-        cross += x * y;
-        error += (y - x) * (y - x);
-    }
-    const double snr = 10.0 * std::log10(signal / error), gain = 20.0 * std::log10(cross / signal);
-    t.logMessage("SNR " + juce::String(snr, 1) + " dB, gain " + juce::String(gain, 6) + " dB");
-    t.expectGreaterThan(snr, 120.0);
-    t.expectWithinAbsoluteError(gain, 0.0, 0.001);
-});
-
 Test transparency("transparency", [](Test& t)
 {
     const auto input = makeNoise(2, 48128);
@@ -717,6 +689,347 @@ Test envelopeResidue("envelope_residue", [](Test& t)
         t.logMessage("block " + juce::String(blockSize) + ": " + juce::String(residue, 1) + " dBc below 16 kHz");
         t.expectLessOrEqual(residue, -75.0, "block size " + juce::String(blockSize));
     }
+});
+
+//==============================================================================
+// Mean envelope while `input` plays, read back from a watermark that is a single steady tone:
+// watermark = 0.5 * intensity * envelope * sine.
+double measureEnvelope(const Buffer& input, float targetFreq, double fs)
+{
+    SteganographyProcessor processor;
+    setPreset(processor, { "", targetFreq, 1.0f, 10.0f, 0.0f });
+    prepare(processor, input.getNumChannels(), 512, fs);
+    processor.setMaskDirectly(makeToneMask());
+    auto audio = input;
+    processInBlocks(processor, audio, 512);
+    const auto mark = subtract(audio, input);
+
+    double sum = 0.0;
+    const int first = input.getNumSamples() / 4; // Past the start of the filter and the envelope
+    for (int i = first; i < mark.getNumSamples(); ++i)
+        sum += std::abs(mark.getSample(0, i));
+    return sum / (mark.getNumSamples() - first) * juce::MathConstants<double>::halfPi / 0.5;
+}
+
+// Agreed for M3: 0.02 in silence, plus 4 * sqrt(2) times the mean absolute value of the band.
+constexpr double envelopeFloor = 0.02, envelopeGain = 4.0 * juce::MathConstants<double>::sqrt2;
+
+Test envelopeBand("envelope_band", [](Test& t)
+{
+    // Noise that fills the band of the watermark exactly, always with the same RMS level.
+    constexpr double rms = 0.1;
+    constexpr int partials = 400;
+    for (float base : { 19000.0f, 15000.0f })
+        for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        {
+            const double low = expectedLow(base, fs), top = expectedTop(base, fs);
+            juce::Random random(7);
+            Buffer noise(1, (int)(fs * 0.5));
+            noise.clear();
+            for (int k = 0; k < partials; ++k)
+            {
+                const double step = juce::MathConstants<double>::twoPi * (low + (top - low) * (k + random.nextDouble()) / partials) / fs;
+                const std::complex<double> rotation = std::polar(1.0, step);
+                auto phasor = std::polar(rms * std::sqrt(2.0 / partials), juce::MathConstants<double>::twoPi * random.nextDouble());
+                for (int i = 0; i < noise.getNumSamples(); ++i, phasor *= rotation)
+                    noise.addSample(0, i, (float)phasor.real());
+            }
+            double mean = 0.0;
+            const int first = noise.getNumSamples() / 4;
+            for (int i = first; i < noise.getNumSamples(); ++i)
+                mean += std::abs(noise.getSample(0, i));
+            mean /= noise.getNumSamples() - first;
+
+            const double expected = envelopeFloor + envelopeGain * mean;
+            const double error = 20.0 * std::log10(measureEnvelope(noise, base, fs) / expected);
+            const auto label = juce::String(fs) + " Hz, base " + juce::String(base);
+            t.logMessage(label + ": " + juce::String(error, 2) + " dB");
+            t.expectWithinAbsoluteError(error, 0.0, 1.0, label);
+        }
+});
+
+Test envelopeRejection("envelope_rejection", [](Test& t)
+{
+    for (float base : { 19000.0f, 15000.0f })
+        for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        {
+            Buffer tone(1, (int)(fs * 0.5));
+            for (int i = 0; i < tone.getNumSamples(); ++i)
+                tone.setSample(0, i, (float)std::sin(juce::MathConstants<double>::twoPi * std::fmod(5000.0 * i / fs, 1.0)));
+            const double error = 20.0 * std::log10(measureEnvelope(tone, base, fs) / envelopeFloor);
+            const auto label = "5 kHz at 0 dBFS, " + juce::String(fs) + " Hz, base " + juce::String(base);
+            t.logMessage(label + ": " + juce::String(error, 2) + " dB over the floor");
+            t.expectWithinAbsoluteError(error, 0.0, 1.0, label);
+        }
+});
+
+Test silenceLevel("silence_level", [](Test& t)
+{
+    // 8 dB below the old floor of 0.05, which gave -52.4 dBFS for Stealth and -43.8 for Balanced.
+    constexpr std::pair<Preset, double> limits[] = { { stealth, -59.5 }, { balanced, -51.0 } };
+    for (const auto& [preset, limit] : limits)
+    {
+        SteganographyProcessor processor;
+        setPreset(processor, preset);
+        prepare(processor, 1, 512);
+        processor.setMaskDirectly(makePicture());
+        Buffer audio(1, (int)(sampleRate * preset.duration));
+        audio.clear();
+        processInBlocks(processor, audio, 512);
+        const double level = 10.0 * std::log10(energyOf(audio) / audio.getNumSamples());
+        t.logMessage(juce::String(preset.name) + ": " + juce::String(level, 1) + " dBFS in silence");
+        t.expectLessOrEqual(level, limit, preset.name);
+        t.expectGreaterOrEqual(level, limit - 3.0, preset.name);
+    }
+});
+
+Test badSamples("bad_samples", [](Test& t)
+{
+    // A NaN from another plugin must not silence or corrupt the watermark for ever.
+    SteganographyProcessor processor;
+    setPreset(processor, { "", 17000.0f, 1.0f, 10.0f, 0.0f });
+    prepare(processor, 1, 512);
+    processor.setMaskDirectly(makeToneMask());
+    auto broken = makeNoise(1, 512);
+    broken.setSample(0, 100, std::numeric_limits<float>::quiet_NaN());
+    broken.setSample(0, 200, std::numeric_limits<float>::infinity());
+    processInBlocks(processor, broken, 512);
+    Buffer audio(1, 8192);
+    audio.clear();
+    processInBlocks(processor, audio, 512);
+    t.expectEquals(countNonFinite(audio), 0);
+    t.expectGreaterThan(energyOf(audio), 0.0);
+});
+
+//==============================================================================
+Test spectrogramView("spectrogram_view", [](Test& t)
+{
+    SteganographyProcessor processor;
+    setPreset(processor, balanced);
+    prepare(processor, 1, 512);
+    processor.setMaskDirectly(makeMask());
+    const auto measureBrightness = [](SpectrogramComponent& view)
+    {
+        const auto image = view.createComponentSnapshot(view.getLocalBounds().withTrimmedLeft(400));
+        double sum = 0.0;
+        for (int y = 60; y < 130; ++y)
+            for (int x = 0; x < image.getWidth(); ++x)
+                sum += image.getPixelAt(x, y).getBrightness();
+        return sum;
+    };
+
+    double brightness[2] {}, expectedLevel = 0.0;
+    for (bool boosted : { false, true })
+    {
+        SpectrogramComponent view(processor);
+        view.setSize(480, 300);
+        view.boostButton.setToggleState(boosted, juce::sendNotificationSync);
+        t.expectEquals(view.getWatermarkGain(), boosted ? 30.0f : 1.0f);
+        t.expect(view.boostButton.getButtonText().contains(boosted ? "x30" : "real level"), "the label must state the scale: " + view.boostButton.getButtonText());
+        const double background = measureBrightness(view);
+
+        Buffer audio(1, 30000);
+        audio.clear();
+        processInBlocks(processor, audio, 512);
+        expectedLevel = 10.0 * std::log10(energyOf(audio) / audio.getNumSamples());
+        view.timerCallback();
+        t.expectWithinAbsoluteError((double)view.getWatermarkLevel(), expectedLevel, 0.5, "the level shown must be the real one");
+        brightness[boosted ? 1 : 0] = measureBrightness(view) - background;
+    }
+    t.logMessage("brightness, real / boosted: " + juce::String(brightness[0], 1) + " / " + juce::String(brightness[1], 1)
+                 + "; level " + juce::String(expectedLevel, 1) + " dBFS");
+    t.expectGreaterThan(brightness[1], 0.0);
+    t.expectGreaterThan(brightness[1], 1.2 * brightness[0]);
+});
+
+Test imageMessages("image_messages", [](Test& t)
+{
+    SteganographyProcessor processor;
+    CanvasComponent canvas(processor);
+    const auto broken = t.folder.getChildFile("broken.png"), text = t.folder.getChildFile("notes.txt"), good = t.folder.getChildFile("good.png");
+    broken.replaceWithText("not an image");
+    text.replaceWithText("not an image");
+    juce::Image image(juce::Image::RGB, 64, 64, true);
+    image.clear({ 16, 16, 32, 32 }, juce::Colours::white);
+    {
+        juce::FileOutputStream stream(good);
+        juce::PNGImageFormat().writeImageToStream(image, stream);
+    }
+
+    for (const auto& file : { broken, text })
+    {
+        canvas.filesDropped({ file.getFullPathName() }, 0, 0);
+        t.expect(canvas.getMessage().contains(file.getFileName()), "must name the file: " + canvas.getMessage());
+        t.expect(!processor.hasValidMask.load());
+    }
+    canvas.filesDropped({ good.getFullPathName() }, 0, 0);
+    t.expect(canvas.getMessage().isEmpty(), "a good image clears the message");
+});
+
+Test standaloneTools("standalone_tools", [](Test& t)
+{
+    // File tools belong to the standalone: a DAW already has its own export.
+    for (auto type : { juce::AudioProcessor::wrapperType_Standalone, juce::AudioProcessor::wrapperType_VST3 })
+    {
+        juce::AudioProcessor::setTypeOfNextNewPlugin(type);
+        SteganographyProcessor processor;
+        juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Undefined);
+        const std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+        int visible = 0;
+        for (auto* child : editor->getChildren())
+            if (auto* button = dynamic_cast<juce::TextButton*>(child))
+                if (button->getButtonText().contains("Detect") || button->getButtonText().contains("Offline"))
+                    visible += button->isVisible() && !button->getBounds().isEmpty() ? 1 : 0;
+        t.expectEquals(visible, type == juce::AudioProcessor::wrapperType_Standalone ? 2 : 0);
+    }
+});
+
+//==============================================================================
+using steganography::detectWatermark;
+
+RenderParameters toParameters(const Preset& preset)
+{
+    return { preset.targetFreq, preset.intensity, preset.duration, preset.blanking };
+}
+
+double getPeriod(const Preset& preset, double fs)
+{
+    return (maskSize * (int)(fs * preset.duration / maskSize) + (int)(fs * preset.blanking)) / fs;
+}
+
+// Something like music: noise that loses 12 dB per octave, with a beat, and a few harmonics.
+Buffer makeMusic(int samples, int seed, double fs = sampleRate)
+{
+    juce::Random random(seed);
+    Buffer audio(1, samples);
+    const double beat = 0.25 + 0.5 * random.nextDouble(), pitch = 80.0 + 400.0 * random.nextDouble();
+    const auto pole = (float)std::exp(-juce::MathConstants<double>::twoPi * (500.0 + 6000.0 * random.nextDouble()) / fs);
+    float a = 0.0f, b = 0.0f;
+    for (int i = 0; i < samples; ++i)
+    {
+        const double time = i / fs, phase = std::fmod(time, beat) / beat;
+        a = pole * a + (1.0f - pole) * (2.0f * random.nextFloat() - 1.0f);
+        b = pole * b + (1.0f - pole) * a;
+        double tone = 0.0;
+        for (int k = 1; k <= 40; k += 3)
+            tone += std::sin(juce::MathConstants<double>::twoPi * std::fmod(pitch * k * (1 + (int)(time / beat) % 4) * time, 1.0)) / (k * k);
+        audio.setSample(0, i, (float)(2.0 * b * std::exp(-5.0 * phase) + 0.2 * tone));
+    }
+    return audio;
+}
+
+std::vector<float> toVector(const Buffer& audio)
+{
+    return { audio.getReadPointer(0), audio.getReadPointer(0) + audio.getNumSamples() };
+}
+
+std::vector<float> renderMarked(const Preset& preset, double seconds, int seed, double fs = sampleRate)
+{
+    SteganographyProcessor processor;
+    setPreset(processor, preset);
+    prepare(processor, 1, 512, fs);
+    processor.setMaskDirectly(makePicture());
+    auto audio = seed < 0 ? Buffer(1, (int)(seconds * fs)) : makeMusic((int)(seconds * fs), seed, fs);
+    if (seed < 0)
+        audio.clear();
+    processInBlocks(processor, audio, 512);
+    return toVector(audio);
+}
+
+Test detectorFinds("detector_finds", [](Test& t)
+{
+    for (const auto& preset : { hd, balanced })
+        for (int seed : { -1, 1, 2 }) // -1: silence
+        {
+            const auto audio = renderMarked(preset, 2.2 * getPeriod(preset, sampleRate), seed);
+            const auto result = detectWatermark(audio, sampleRate, makePicture(), toParameters(preset));
+            t.logMessage(juce::String(preset.name) + ", signal " + juce::String(seed) + ": " + juce::String(result.score, 3) + " at " + juce::String(result.offset, 3) + " s");
+            t.expect(result.isDetected(), preset.name);
+        }
+});
+
+Test detectorOffset("detector_offset", [](Test& t)
+{
+    for (const auto& [preset, fs] : { std::pair { hd, 48000.0 }, std::pair { balanced, 48000.0 }, std::pair { balanced, 96000.0 } })
+        {
+            const double period = getPeriod(preset, fs), column = (int)(fs * preset.duration / maskSize) / fs;
+            const auto whole = renderMarked(preset, 3.0 * period, 1, fs);
+            for (double cut : { 0.0, 1.2345, 5.4321 })
+            {
+                const std::vector<float> audio(whole.begin() + (int)(cut * fs), whole.end());
+                const auto result = detectWatermark(audio, fs, makePicture(), toParameters(preset));
+                double error = result.offset - (cut > 0.0 ? period - cut : 0.0);
+                error -= period * std::round(error / period);
+                t.logMessage(juce::String(preset.name) + " " + juce::String(fs) + " Hz, cut " + juce::String(cut, 4) + " s: score "
+                             + juce::String(result.score, 3) + ", error " + juce::String(error / column, 2) + " columns");
+                t.expect(result.isDetected());
+                t.expectWithinAbsoluteError(error / column, 0.0, 1.0);
+            }
+        }
+});
+
+Test detectorResampled("detector_resampled", [](Test& t)
+{
+    // Rendered at 48 kHz and converted to 44.1: the band and the timing are still those of 48.
+    const auto audio = renderMarked(balanced, 4.0 * getPeriod(balanced, 48000.0), 1);
+    std::vector<float> converted((size_t)((double)audio.size() * 44100.0 / 48000.0) - 256);
+    juce::WindowedSincInterpolator().process(48000.0 / 44100.0, audio.data(), converted.data(), (int)converted.size());
+    const auto result = detectWatermark(converted, 44100.0, makePicture(), toParameters(balanced));
+    t.logMessage("score " + juce::String(result.score, 3));
+    t.expect(result.isDetected());
+});
+
+Test detectorSilentOnOthers("detector_no_false_positives", [](Test& t)
+{
+    // Unmarked signals, each against a different preset, and one marked with another picture.
+    const Preset presets[] = { stealth, balanced, hd, dense };
+    std::vector<double> scores(24, 1.0);
+    std::vector<std::thread> threads;
+    std::atomic<int> next { 0 };
+    for (int i = 0; i < 4; ++i)
+        threads.emplace_back([&]
+        {
+            for (int seed; (seed = next++) < (int)scores.size();)
+            {
+                const auto& preset = presets[seed % 4];
+                const double seconds = (1.1 + 0.4 * (seed % 5)) * getPeriod(preset, sampleRate);
+                const auto audio = seed % 6 == 5 ? makeNoise(1, (int)(seconds * sampleRate)) : makeMusic((int)(seconds * sampleRate), 100 + seed);
+                scores[(size_t)seed] = detectWatermark(toVector(audio), sampleRate, makePicture(), toParameters(preset)).score;
+            }
+        });
+    for (auto& thread : threads)
+        thread.join();
+    const double worst = *std::max_element(scores.begin(), scores.end());
+    t.logMessage("highest score of " + juce::String((int)scores.size()) + " unmarked signals: " + juce::String(worst, 3));
+    t.expectLessThan(worst, steganography::DetectionResult::threshold);
+
+    const auto marked = renderMarked(balanced, 2.2 * getPeriod(balanced, sampleRate), 1);
+    const auto other = detectWatermark(marked, sampleRate, makeMask(), toParameters(balanced));
+    t.logMessage("another picture: " + juce::String(other.score, 3));
+    t.expect(!other.isDetected(), "another picture");
+});
+
+Test detectorFile("detector_file", [](Test& t)
+{
+    const auto file = t.folder.getChildFile("in.wav");
+    steganography::DetectionResult result;
+    const auto detect = [&](const std::function<bool()>& cancel = {})
+    {
+        return steganography::detectWatermarkInFile(file, makePicture(), toParameters(balanced), result, {}, cancel);
+    };
+
+    t.expect(detect().failed(), "missing file");
+    writeWav(file, makeNoise(2, 48000));
+    t.expect(detect().failed(), "shorter than one image");
+
+    const auto marked = renderMarked(balanced, 8.0, 1);
+    Buffer stereo(2, (int)marked.size());
+    for (int ch = 0; ch < 2; ++ch)
+        stereo.copyFrom(ch, 0, marked.data(), (int)marked.size());
+    writeWav(file, stereo);
+    t.expect(detect([] { return true; }).failed(), "cancelled");
+    t.expect(detect().wasOk());
+    t.expect(result.isDetected(), "score " + juce::String(result.score, 3));
 });
 
 // Naive bank in double precision that goes through the same calls as the real one. Its
@@ -1039,9 +1352,67 @@ struct ConsoleRunner : juce::UnitTestRunner
 };
 } // namespace
 
+// For trying real tracks and codecs by hand, always with the test picture:
+//   SigilTests render <preset> <in> <out.wav>
+//   SigilTests detect <preset> <file>...
+//   SigilTests snapshot <preset> <out.png>
+int runTool(const juce::StringArray& arguments)
+{
+    for (const auto& preset : { stealth, balanced, hd, dense })
+    {
+        if (arguments[1] != preset.name)
+            continue;
+        if (arguments[0] == "render" && arguments.size() == 4)
+        {
+            const auto result = renderFile(juce::File(arguments[2]), juce::File(arguments[3]), toParameters(preset), makePicture());
+            std::cout << (result.wasOk() ? "ok" : result.getErrorMessage()) << std::endl;
+            return result.wasOk() ? 0 : 1;
+        }
+        if (arguments[0] == "snapshot")
+        {
+            juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Standalone);
+            SteganographyProcessor processor;
+            setPreset(processor, preset);
+            prepare(processor, 1, 512, 44100.0);
+            processor.setMaskDirectly(makePicture());
+            const std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+            const auto refresh = [](juce::Component& component)
+            {
+                for (auto* child : component.getChildren())
+                    if (auto* view = dynamic_cast<SpectrogramComponent*>(child))
+                        view->timerCallback();
+            };
+            auto audio = makeMusic(44100 * 10, 1, 44100.0);
+            for (int start = 0; start + 16384 <= audio.getNumSamples(); start += 16384)
+            {
+                Buffer block(audio.getArrayOfWritePointers(), 1, start, 16384);
+                processInBlocks(processor, block, 512);
+                refresh(*editor);
+            }
+            const juce::File file(arguments[2]);
+            file.deleteFile(); // The stream would append
+            juce::FileOutputStream stream(file);
+            return juce::PNGImageFormat().writeImageToStream(editor->createComponentSnapshot(editor->getLocalBounds()), stream) ? 0 : 1;
+        }
+        for (int i = 2; arguments[0] == "detect" && i < arguments.size(); ++i)
+        {
+            steganography::DetectionResult found;
+            const auto result = steganography::detectWatermarkInFile(juce::File(arguments[i]), makePicture(), toParameters(preset), found);
+            std::cout << preset.name << " | " << juce::File(arguments[i]).getFileName() << " | "
+                      << (result.wasOk() ? juce::String(found.score, 3) + " at " + juce::String(found.offset, 3) + " s" : result.getErrorMessage()) << std::endl;
+        }
+        return 0;
+    }
+    std::cout << "Unknown preset" << std::endl;
+    return 1;
+}
+
 int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juce;
+    if (argc > 3)
+        return runTool(juce::StringArray(argv + 1, argc - 1));
+
     ConsoleRunner runner;
     runner.setAssertOnFailure(false);
 
