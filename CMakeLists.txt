@@ -48,8 +48,21 @@ target_sources(SteganographyPlugin
 # Suppress VST2 replacement error
 target_compile_definitions(SteganographyPlugin PUBLIC JUCE_VST3_CAN_REPLACE_VST2=0)
 
+# Fonts of the UI, with their licence (SIL OFL 1.1), so that it looks the same on every system
+juce_add_binary_data(SigilFonts
+    HEADER_NAME SigilFonts.h
+    NAMESPACE SigilFonts
+    SOURCES
+        Assets/fonts/IBMPlexSans-Regular.ttf
+        Assets/fonts/IBMPlexSans-SemiBold.ttf
+        Assets/fonts/IBMPlexMono-Regular.ttf
+        Assets/fonts/OFL.txt
+)
+set_target_properties(SigilFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+
 target_link_libraries(SteganographyPlugin
     PRIVATE
+        SigilFonts
         juce::juce_audio_utils
         juce::juce_dsp
         juce::juce_gui_extra
@@ -81,6 +94,7 @@ target_compile_definitions(SigilTests PRIVATE
     JUCE_USE_CURL=0)
 
 target_link_libraries(SigilTests PRIVATE
+    SigilFonts
     juce::juce_audio_utils
     juce::juce_dsp
     juce::juce_gui_extra)
@@ -92,7 +106,7 @@ foreach(_test
         transparency
         band_below_nyquist legibility block_invariance envelope_residue without_image
         envelope_band envelope_rejection silence_level bad_samples
-        spectrogram_view image_messages standalone_tools
+        spectrogram_view colour_maps drop_files file_tasks preset_selector knob_text editor_size standalone_tools
         detector_finds detector_offset detector_resampled detector_no_false_positives detector_file
         oscillator_accuracy oscillator_glide
         bridge_order edge_mask edge_mask_time)

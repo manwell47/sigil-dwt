@@ -28,7 +28,7 @@ The image is a bank of quiet sines added on top of the audio, between 15 and 24 
 | :--- | :--- | :--- |
 | **Additive only**: the dry signal is never filtered, delayed or limited. | **Dual Sobel filter**: contours from the luminance and alpha channels. | **Lock-free audio thread**: no locks, no allocations. |
 | **Follows the music**: the watermark rises and falls with the level of its own band. | **PNG and JPG**, with or without transparency. | **SIMD oscillator bank**: 320 sines in about 0.6 % of one core (stereo, 48 kHz, development PC). |
-| **32-bit float WAV export** (standalone). | **Honest view**: shows the watermark boosted ×30 or at its real level, and its level in dBFS. | **Background work**: image analysis, export and detection never block the audio. |
+| **32-bit float WAV export** (standalone). | **Honest view**: shows the watermark boosted ×30 or at its real level, and always its real level in dBFS and the headroom. | **Background work**: image analysis, export and detection never block the audio. |
 
 ---
 
@@ -54,11 +54,11 @@ Masks reach the audio thread through a lock-free **triple buffer** with a single
 
 ## 🔍 Detection (standalone)
 
-**Detect Watermark...** looks for the current image in an audio file. It needs the same image, frequency, length and blanking as when the file was rendered. It averages every repetition and gives a similarity score: 0.2 or more is a match, and anything below is *inconclusive*, which does not mean that there is no watermark.
+The **Verify** tab looks for the current image in an audio file: choose it, or drop it on the window. It needs the same image, frequency, length and blanking as when the file was rendered. It averages every repetition and gives a similarity score: 0.2 or more is a match, and anything below is *inconclusive*, which does not mean that there is no watermark.
 
 Scores measured with one test picture on two whole songs:
 
-| Format | Stealth | Balanced | High Definition |
+| Format | Stealth | Balanced | High definition |
 | :--- | :--- | :--- | :--- |
 | WAV, 32-bit float | 0.83 / 0.69 | 0.88 / 0.63 | 0.90 / 0.91 |
 | FLAC, 44.1 kHz, 16-bit | 0.75 / 0.58 | 0.90 / 0.66 | 0.91 / 0.91 |
@@ -73,10 +73,10 @@ The same songs without a watermark never went over 0.11. Your material will give
 
 ## 🎛️ Presets
 
-*   **🕵️ Stealth Watermark:** the quietest, from 19 kHz up, with long pauses. The hardest to hear, and the first to be lost in MP3 or Opus.
-*   **⚖️ Balanced Print:** from 17 kHz up. Easier to read and it survives common lossy formats, but it can be heard as a faint hiss in quiet passages.
-*   **💎 High Definition:** from 16 kHz up. The clearest picture, with audible hiss.
-*   **🧱 Dense Fill:** from 15 kHz up, at full intensity and with short cycles. An effect for sound design, clearly audible.
+*   **🕵️ Stealth:** the quietest, from 19 kHz up, with long pauses. The hardest to hear, and the first to be lost in MP3 or Opus.
+*   **⚖️ Balanced:** from 17 kHz up. Easier to read and it survives common lossy formats, but it can be heard as a faint hiss in quiet passages.
+*   **💎 High definition:** from 16 kHz up. The clearest picture, with audible hiss.
+*   **🧱 Dense fill:** from 15 kHz up, at full intensity and with short cycles. An effect for sound design, clearly audible.
 
 ---
 
@@ -131,4 +131,6 @@ SIGIL DWT, both its source code and the binaries published here, is free softwar
 
 *   **[JUCE 9](https://juce.com/)** (Raw Material Software) is available under the AGPLv3 or a commercial licence. This project uses it under the **AGPLv3**, so whoever distributes a modified version must also offer its source code under the AGPLv3, unless they hold a commercial JUCE licence and permission from the author of SIGIL DWT.
 *   JUCE bundles third-party code (VST3 SDK, FLAC, Ogg Vorbis, libpng, jpeglib and others) under its own licences, listed in `JUCE/LICENSE.md`.
+*   The fonts **IBM Plex Sans** and **IBM Plex Mono** (IBM Corp.) are embedded in the binaries under the SIL Open Font License 1.1. See [`Assets/fonts/OFL.txt`](Assets/fonts/OFL.txt).
+*   The colour maps **Inferno** and **Viridis** (Nathaniel Smith and Stefan van der Walt) are in the public domain (CC0).
 *   VST is a registered trademark of Steinberg Media Technologies GmbH.

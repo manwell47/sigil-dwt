@@ -416,12 +416,17 @@ juce::AudioProcessorEditor* SteganographyProcessor::createEditor()
     return new SteganographyEditor (*this);
 }
 
-// State: the parameter tree plus "version" and, if there is an image, "mask"
-// (320x320 values quantised to 8 bits, compressed).
+// State: the parameter tree plus "version", the size of the window if it was ever open and, if
+// there is an image, "mask" (320x320 values quantised to 8 bits, compressed).
 void SteganographyProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = treeState.copyState();
     state.setProperty("version", 1, nullptr);
+    if (editorWidth.load() > 0 && editorHeight.load() > 0)
+    {
+        state.setProperty("editorWidth", editorWidth.load(), nullptr);
+        state.setProperty("editorHeight", editorHeight.load(), nullptr);
+    }
     
     const auto mask = getMaskCopy();
     if (!mask.empty())
@@ -453,6 +458,14 @@ void SteganographyProcessor::setStateInformation (const void* data, int sizeInBy
     const juce::var maskData = state["mask"];
     state.removeProperty("mask", nullptr);
     state.removeProperty("version", nullptr);
+    if (state.hasProperty("editorWidth") && state.hasProperty("editorHeight"))
+    {
+        // Used the next time that the window opens
+        editorWidth.store((int)state["editorWidth"]);
+        editorHeight.store((int)state["editorHeight"]);
+    }
+    state.removeProperty("editorWidth", nullptr);
+    state.removeProperty("editorHeight", nullptr);
     treeState.replaceState(state);
     
     if (const auto* compressed = maskData.getBinaryData())

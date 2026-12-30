@@ -88,6 +88,9 @@ public:
     // Copy of the current mask, empty if there is none. For any thread but the audio one.
     std::vector<float> getMaskCopy() const;
     
+    // Last size of the window, 0 if it was never open. Saved with the state.
+    std::atomic<int> editorWidth { 0 }, editorHeight { 0 };
+
     // Spectrogram FIFO for the UI (Interleaved: Dry, Wet, Dry, Wet)
     juce::AbstractFifo spectrogramFifo { 65536 };
     std::vector<float> spectrogramData = std::vector<float>(65536, 0.0f);

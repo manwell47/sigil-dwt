@@ -802,53 +802,134 @@ Test badSamples("bad_samples", [](Test& t)
 });
 
 //==============================================================================
+std::unique_ptr<SteganographyEditor> makeEditor(SteganographyProcessor& processor)
+{
+    return std::unique_ptr<SteganographyEditor>(static_cast<SteganographyEditor*>(processor.createEditor()));
+}
+
+// The type is only read when a processor is created.
+std::unique_ptr<SteganographyProcessor> makeProcessor(juce::AudioProcessor::WrapperType type)
+{
+    juce::AudioProcessor::setTypeOfNextNewPlugin(type);
+    auto processor = std::make_unique<SteganographyProcessor>();
+    juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Undefined);
+    return processor;
+}
+
+// There is no message loop in the tests: do what the timers would, until the file is finished.
+void waitForTask(SteganographyEditor& editor)
+{
+    editor.update();
+    for (int i = 0; i < 3000 && editor.getActionButton().getButtonText() == "Cancel"; ++i)
+    {
+        juce::Thread::sleep(10);
+        editor.update();
+    }
+}
+
 Test spectrogramView("spectrogram_view", [](Test& t)
 {
     SteganographyProcessor processor;
     setPreset(processor, balanced);
     prepare(processor, 1, 512);
     processor.setMaskDirectly(makeMask());
-    const auto measureBrightness = [](SpectrogramComponent& view)
+
+    SpectrogramComponent view(processor);
+    view.setPreviewOpacity(0.0f);
+    view.setSize(580, 400);
+    auto& plot = view.getPlot();
+    const auto takeSnapshot = [&] { return plot.createComponentSnapshot(plot.getLocalBounds()); };
+    const auto measureBrightness = [&]
     {
-        const auto image = view.createComponentSnapshot(view.getLocalBounds().withTrimmedLeft(400));
+        // Only the band of the watermark, 17 to 22 kHz, and its latest columns
+        const auto picture = takeSnapshot();
         double sum = 0.0;
-        for (int y = 60; y < 130; ++y)
-            for (int x = 0; x < image.getWidth(); ++x)
-                sum += image.getPixelAt(x, y).getBrightness();
+        for (int y = plot.getHeight() * 3 / 24; y < plot.getHeight() * 6 / 24; ++y)
+            for (int x = plot.getWidth() - 30; x < plot.getWidth(); ++x)
+                sum += picture.getPixelAt(x, y).getBrightness();
         return sum;
     };
 
-    double brightness[2] {}, expectedLevel = 0.0;
-    for (bool boosted : { false, true })
-    {
-        SpectrogramComponent view(processor);
-        view.setSize(480, 300);
-        view.boostButton.setToggleState(boosted, juce::sendNotificationSync);
-        t.expectEquals(view.getWatermarkGain(), boosted ? 30.0f : 1.0f);
-        t.expect(view.boostButton.getButtonText().contains(boosted ? "x30" : "real level"), "the label must state the scale: " + view.boostButton.getButtonText());
-        const double background = measureBrightness(view);
+    const double background = measureBrightness();
+    Buffer audio(1, 30000);
+    audio.clear();
+    processInBlocks(processor, audio, 512);
+    const double expectedLevel = 10.0 * std::log10(energyOf(audio) / audio.getNumSamples());
+    const double expectedHeadroom = -20.0 * std::log10(audio.getMagnitude(0, audio.getNumSamples()));
+    view.timerCallback();
+    t.expectWithinAbsoluteError((double)view.getWatermarkLevel(), expectedLevel, 0.5, "the level shown must be the real one");
+    t.expect(view.getHeadroom().has_value());
+    t.expectWithinAbsoluteError((double)view.getHeadroom().value_or(0.0f), expectedHeadroom, 1.0, "headroom");
 
-        Buffer audio(1, 30000);
-        audio.clear();
-        processInBlocks(processor, audio, 512);
-        expectedLevel = 10.0 * std::log10(energyOf(audio) / audio.getNumSamples());
-        view.timerCallback();
-        t.expectWithinAbsoluteError((double)view.getWatermarkLevel(), expectedLevel, 0.5, "the level shown must be the real one");
-        brightness[boosted ? 1 : 0] = measureBrightness(view) - background;
+    // The scale also applies to what was already drawn
+    double brightness[2] {};
+    for (bool boosted : { true, false })
+    {
+        view.setBoosted(boosted);
+        t.expectEquals(view.getWatermarkGain(), boosted ? 30.0f : 1.0f);
+        t.expect(view.getScaleDescription().contains(boosted ? "30 (+29.5 dB)" : "real level"), "must state the scale: " + view.getScaleDescription());
+        brightness[boosted ? 1 : 0] = measureBrightness() - background;
+        t.expectWithinAbsoluteError((double)view.getWatermarkLevel(), expectedLevel, 0.5, "the level does not depend on the view");
     }
     t.logMessage("brightness, real / boosted: " + juce::String(brightness[0], 1) + " / " + juce::String(brightness[1], 1)
                  + "; level " + juce::String(expectedLevel, 1) + " dBFS");
     t.expectGreaterThan(brightness[1], 0.0);
     t.expectGreaterThan(brightness[1], 1.2 * brightness[0]);
+
+    // Adding the columns little by little gives the same picture as drawing all of them again
+    view.setBoosted(true);
+    for (int i = 0; i < 5; ++i)
+    {
+        processInBlocks(processor, audio, 512);
+        view.timerCallback();
+        takeSnapshot();
+    }
+    const auto gradual = takeSnapshot();
+    view.setColourMap(ColourMap::viridis);
+    const auto otherColours = takeSnapshot();
+    view.setColourMap(ColourMap::inferno);
+    const auto redrawn = takeSnapshot();
+    int differences = 0, changes = 0;
+    for (int y = 0; y < gradual.getHeight(); ++y)
+        for (int x = 0; x < gradual.getWidth(); ++x)
+        {
+            differences += gradual.getPixelAt(x, y) == redrawn.getPixelAt(x, y) ? 0 : 1;
+            changes += gradual.getPixelAt(x, y) == otherColours.getPixelAt(x, y) ? 0 : 1;
+        }
+    t.expectEquals(differences, 0);
+    t.expectGreaterThan(changes, 100, "another colour map must repaint the past");
 });
 
-Test imageMessages("image_messages", [](Test& t)
+Test colourMaps("colour_maps", [](Test& t)
 {
-    SteganographyProcessor processor;
-    CanvasComponent canvas(processor);
+    // Lightness (L*) must rise evenly, or the picture would show edges that are not there.
+    for (auto map : { ColourMap::inferno, ColourMap::viridis, ColourMap::phosphor })
+    {
+        const auto getLightness = [colours = getColourMap(map)](int index)
+        {
+            const auto linear = [](juce::uint32 channel)
+            {
+                const double value = (channel & 255) / 255.0;
+                return value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+            };
+            const double y = 0.2126 * linear(colours[index] >> 16) + 0.7152 * linear(colours[index] >> 8) + 0.0722 * linear(colours[index]);
+            return y > 0.008856 ? 116.0 * std::cbrt(y) - 16.0 : 903.3 * y;
+        };
+        t.expectGreaterThan(getLightness(255) - getLightness(0), 70.0);
+        const double step = (getLightness(255) - getLightness(0)) / 255.0;
+        for (int i = 8; i < 256; i += 8)
+            t.expectWithinAbsoluteError(getLightness(i) - getLightness(i - 8), 8.0 * step, 6.0 * step, "step " + juce::String(i));
+    }
+});
+
+Test dropFiles("drop_files", [](Test& t)
+{
+    using Level = StatusBar::Level;
     const auto broken = t.folder.getChildFile("broken.png"), text = t.folder.getChildFile("notes.txt"), good = t.folder.getChildFile("good.png");
+    const auto audio = t.folder.getChildFile("music.wav");
     broken.replaceWithText("not an image");
     text.replaceWithText("not an image");
+    writeWav(audio, makeNoise(2, 48000 * 30)); // Two turns of Stealth
     juce::Image image(juce::Image::RGB, 64, 64, true);
     image.clear({ 16, 16, 32, 32 }, juce::Colours::white);
     {
@@ -856,14 +937,152 @@ Test imageMessages("image_messages", [](Test& t)
         juce::PNGImageFormat().writeImageToStream(image, stream);
     }
 
-    for (const auto& file : { broken, text })
+    for (auto type : { juce::AudioProcessor::wrapperType_Standalone, juce::AudioProcessor::wrapperType_VST3 })
     {
-        canvas.filesDropped({ file.getFullPathName() }, 0, 0);
-        t.expect(canvas.getMessage().contains(file.getFileName()), "must name the file: " + canvas.getMessage());
-        t.expect(!processor.hasValidMask.load());
+        const bool isStandalone = type == juce::AudioProcessor::wrapperType_Standalone;
+        const auto processor = makeProcessor(type);
+        const auto editor = makeEditor(*processor);
+        const auto& status = editor->getStatusBar();
+        const auto drop = [&](const juce::File& file)
+        {
+            editor->fileDragEnter({ file.getFullPathName() }, 0, 0);
+            t.expect(editor->getDropOverlay().isVisible(), "must say what will happen");
+            t.expect(!editor->getDropOverlay().getBounds().intersects(status.getBounds()), "must not cross the text of the status bar");
+            editor->filesDropped({ file.getFullPathName() }, 0, 0);
+            t.expect(!editor->getDropOverlay().isVisible());
+        };
+
+        for (const auto& file : { broken, text })
+        {
+            drop(file);
+            t.expect(status.getMessage().contains(file.getFileName()), "must name the file: " + status.getMessage());
+            t.expect(status.getLevel() == Level::error);
+            t.expect(!processor->hasValidMask.load());
+        }
+
+        if (isStandalone)
+        {
+            drop(audio);
+            t.expect(status.getMessage().contains("Load an image first"), status.getMessage());
+        }
+
+        drop(good);
+        t.expect(status.getLevel() != Level::error, "a good image clears the error");
+        for (int i = 0; i < 500 && !processor->hasValidMask.load(); ++i)
+            juce::Thread::sleep(10);
+        t.expect(processor->hasValidMask.load());
+
+        if (isStandalone)
+        {
+            editor->setTab(SteganographyEditor::Tab::verify);
+            drop(audio);
+            waitForTask(*editor);
+            t.expectEquals(editor->getVerifyPanel().getVerdict(), juce::String("Inconclusive"), "noise has no watermark");
+        }
+        else
+        {
+            drop(audio);
+            t.expect(status.getLevel() == Level::error, "a DAW only takes images: " + status.getMessage());
+        }
     }
-    canvas.filesDropped({ good.getFullPathName() }, 0, 0);
-    t.expect(canvas.getMessage().isEmpty(), "a good image clears the message");
+});
+
+Test fileTasks("file_tasks", [](Test& t)
+{
+    // Render and verify through the editor, without any dialog.
+    const auto processor = makeProcessor(juce::AudioProcessor::wrapperType_Standalone);
+    processor->setMaskDirectly(makePicture());
+    setPreset(*processor, balanced);
+    const auto editor = makeEditor(*processor);
+    const auto in = t.folder.getChildFile("in.wav"), out = t.folder.getChildFile("out.wav"), surround = t.folder.getChildFile("surround.wav");
+    writeWav(in, makeNoise(1, 48000 * 20, 0.02f));
+    writeWav(surround, makeNoise(6, 4096));
+
+    editor->startOfflineRender(in, out);
+    waitForTask(*editor);
+    t.expect(editor->getStatusBar().getMessage().contains(out.getFileName()), editor->getStatusBar().getMessage());
+    t.expect(out.existsAsFile());
+
+    editor->setTab(SteganographyEditor::Tab::verify);
+    editor->startDetection(out);
+    waitForTask(*editor);
+    t.expectEquals(editor->getVerifyPanel().getVerdict(), juce::String("Watermark found"));
+
+    editor->setTab(SteganographyEditor::Tab::embed);
+    editor->startOfflineRender(surround, t.folder.getChildFile("never.wav"));
+    waitForTask(*editor);
+    t.expect(editor->getStatusBar().getLevel() == StatusBar::Level::error);
+    t.expect(editor->getStatusBar().getMessage().contains("6 channels"), editor->getStatusBar().getMessage());
+
+    // Closing the window in the middle of a render must neither crash nor leave a file behind
+    const auto unfinished = t.folder.getChildFile("unfinished.wav");
+    writeWav(in, makeNoise(2, 48000 * 60, 0.02f));
+    auto other = makeEditor(*processor);
+    other->startOfflineRender(in, unfinished);
+    other.reset();
+    t.expect(!unfinished.existsAsFile());
+});
+
+Test presetSelector("preset_selector", [](Test& t)
+{
+    SteganographyProcessor processor;
+    const auto editor = makeEditor(processor);
+    auto& selector = editor->getPresetSelector();
+    editor->update();
+    t.expectEquals(selector.getSelected(), 0, "the default values are Stealth");
+    const Preset* all[] = { &stealth, &balanced, &hd, &dense };
+    for (int i = 0; i < 4; ++i)
+    {
+        selector.onChange(i);
+        t.expectEquals(selector.getSelected(), i);
+        t.expectWithinAbsoluteError(getParameter(processor, "targetFreq"), all[i]->targetFreq, 0.01f);
+        t.expectWithinAbsoluteError(getParameter(processor, "intensity"), all[i]->intensity, 1.0e-4f);
+        t.expectWithinAbsoluteError(getParameter(processor, "duration"), all[i]->duration, 1.0e-4f);
+        t.expectWithinAbsoluteError(getParameter(processor, "blanking"), all[i]->blanking, 1.0e-4f);
+    }
+    setParameter(processor, "blanking", 9.0f);
+    editor->update();
+    t.expectEquals(selector.getSelected(), -1, "no longer a preset");
+});
+
+Test knobText("knob_text", [](Test& t)
+{
+    Knob frequency(Knob::Unit::hertz), seconds(Knob::Unit::seconds);
+    t.expectEquals(frequency.getTextFromValue(17280.0), juce::String("17.3 kHz"));
+    for (const char* text : { "17.25", "17,25k", "17.25 kHz", "17250", " 17250 Hz" })
+        t.expectWithinAbsoluteError(frequency.getValueFromText(text), 17250.0, 0.001, text);
+    t.expectEquals(seconds.getTextFromValue(1.5), juce::String("1.5 s"));
+    t.expectWithinAbsoluteError(seconds.getValueFromText("2,75 s"), 2.75, 1.0e-6);
+});
+
+Test editorSize("editor_size", [](Test& t)
+{
+    SteganographyProcessor source;
+    juce::MemoryBlock older, state;
+    source.getStateInformation(older); // The window was never open: like the states before this property
+    {
+        const auto editor = makeEditor(source);
+        t.expectEquals(editor->getWidth(), theme::metrics::defaultWidth);
+        t.expectEquals(editor->getHeight(), theme::metrics::defaultHeight);
+        editor->setSize(900, 620);
+    }
+    source.getStateInformation(state);
+
+    SteganographyProcessor restored;
+    restored.setStateInformation(older.getData(), (int)older.getSize());
+    t.expectEquals(makeEditor(restored)->getWidth(), theme::metrics::defaultWidth, "older state");
+    restored.setStateInformation(state.getData(), (int)state.getSize());
+    auto editor = makeEditor(restored);
+    t.expectEquals(editor->getWidth(), 900);
+    t.expectEquals(editor->getHeight(), 620);
+
+    restored.editorWidth.store(100000);
+    restored.editorHeight.store(1);
+    editor.reset();
+    // The old one is gone by now: it would have written its own size
+    editor = makeEditor(restored);
+    t.expectEquals(editor->getWidth(), theme::metrics::maxWidth, "out of range");
+    t.expectEquals(editor->getHeight(), theme::metrics::minHeight, "out of range");
 });
 
 Test standaloneTools("standalone_tools", [](Test& t)
@@ -871,15 +1090,12 @@ Test standaloneTools("standalone_tools", [](Test& t)
     // File tools belong to the standalone: a DAW already has its own export.
     for (auto type : { juce::AudioProcessor::wrapperType_Standalone, juce::AudioProcessor::wrapperType_VST3 })
     {
-        juce::AudioProcessor::setTypeOfNextNewPlugin(type);
-        SteganographyProcessor processor;
-        juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Undefined);
-        const std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+        const auto processor = makeProcessor(type);
+        const auto editor = makeEditor(*processor);
         int visible = 0;
         for (auto* child : editor->getChildren())
-            if (auto* button = dynamic_cast<juce::TextButton*>(child))
-                if (button->getButtonText().contains("Detect") || button->getButtonText().contains("Offline"))
-                    visible += button->isVisible() && !button->getBounds().isEmpty() ? 1 : 0;
+            if (child == &editor->getActionButton() || child == &editor->getTabSelector())
+                visible += child->isVisible() && !child->getBounds().isEmpty() ? 1 : 0;
         t.expectEquals(visible, type == juce::AudioProcessor::wrapperType_Standalone ? 2 : 0);
     }
 });
@@ -1352,10 +1568,221 @@ struct ConsoleRunner : juce::UnitTestRunner
 };
 } // namespace
 
+// An editor of the standalone with everything that the timers and the audio device would do.
+struct Snapshot
+{
+    Snapshot(const Preset& preset, double fs, int channels, const std::vector<float>& mask, juce::AudioProcessor::WrapperType type = juce::AudioProcessor::wrapperType_Standalone)
+        : processor(makeProcessor(type))
+    {
+        setPreset(*processor, preset);
+        prepare(*processor, channels, 512, fs);
+        processor->setMaskDirectly(mask);
+        editor = makeEditor(*processor);
+        refresh();
+    }
+
+    void refresh()
+    {
+        editor->getCanvas().timerCallback();
+        editor->getSpectrogram().timerCallback();
+        editor->update();
+    }
+
+    // Before playing: the width of the columns follows the scale of the screen, known when painting
+    void useScale(float scale) { editor->createComponentSnapshot(editor->getLocalBounds(), true, scale); }
+
+    void play(const Buffer& mono)
+    {
+        for (int start = 0; start + 4096 <= mono.getNumSamples(); start += 4096)
+        {
+            Buffer block(processor->getTotalNumInputChannels(), 4096);
+            for (int ch = 0; ch < block.getNumChannels(); ++ch)
+                block.copyFrom(ch, 0, mono, 0, start, 4096);
+            processInBlocks(*processor, block, 512);
+            editor->getSpectrogram().timerCallback();
+        }
+        refresh();
+    }
+
+    bool save(const juce::File& file, float scale = 1.0f)
+    {
+        refresh();
+        file.deleteFile(); // The stream would append
+        file.getParentDirectory().createDirectory();
+        juce::FileOutputStream stream(file);
+        const bool ok = stream.openedOk() && juce::PNGImageFormat().writeImageToStream(editor->createComponentSnapshot(editor->getLocalBounds(), true, scale), stream);
+        std::cout << (ok ? "" : "FAILED ") << file.getFullPathName() << std::endl;
+        return ok;
+    }
+
+    std::unique_ptr<SteganographyProcessor> processor;
+    std::unique_ptr<SteganographyEditor> editor;
+};
+
+Buffer readExcerpt(const juce::File& file, double seconds)
+{
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    const std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+    if (reader == nullptr)
+        return {};
+    Buffer audio((int)reader->numChannels, (int)juce::jmin((double)reader->lengthInSamples, seconds * reader->sampleRate));
+    reader->read(&audio, 0, audio.getNumSamples(), juce::jmin((juce::int64)(60.0 * reader->sampleRate), reader->lengthInSamples - audio.getNumSamples()), true, true);
+    return audio;
+}
+
+// How long the CPU needs to paint, in the worst case: without the GPU that draws the real window on Windows.
+void measurePainting()
+{
+    Snapshot shot(balanced, 48000.0, 2, makePicture());
+    shot.editor->setSize(1920, 1080);
+    shot.play(makeMusic(48000 * 40, 1));
+    auto& plot = shot.editor->getSpectrogram().getPlot();
+    const auto measure = [&](juce::Component& component, bool isSoftware)
+    {
+        juce::Image target = isSoftware ? juce::Image(juce::Image::RGB, component.getWidth(), component.getHeight(), true, juce::SoftwareImageType())
+                                        : juce::Image(juce::Image::RGB, component.getWidth(), component.getHeight(), true);
+        const auto audio = makeMusic(4096, 2);
+        double total = 0.0, worst = 0.0;
+        constexpr int frames = 200;
+        for (int i = 0; i < frames; ++i)
+        {
+            shot.play(audio); // At least one new column every few frames
+            const double start = juce::Time::getMillisecondCounterHiRes();
+            {
+                juce::Graphics g(target);
+                component.paintEntireComponent(g, true);
+            }
+            const double time = juce::Time::getMillisecondCounterHiRes() - start;
+            total += time;
+            worst = juce::jmax(worst, time);
+        }
+        return juce::String(total / frames, 2) + " ms (worst " + juce::String(worst, 2) + ")";
+    };
+    struct Blank : juce::Component { void paint(juce::Graphics& g) override { g.fillAll(juce::Colours::black); } } blank;
+    blank.setSize(plot.getWidth(), plot.getHeight());
+    std::cout << "paint() at 1920x1080, plot of " << plot.getWidth() << "x" << plot.getHeight() << std::endl;
+    std::cout << "  plot, every frame:   software " << measure(plot, true) << ", native " << measure(plot, false) << std::endl;
+    std::cout << "  as large but blank:  software " << measure(blank, true) << ", native " << measure(blank, false) << std::endl;
+    std::cout << "  whole window, once:  software " << measure(*shot.editor, true) << ", native " << measure(*shot.editor, false) << std::endl;
+}
+
+// Every state of the window that has to be looked at after changing the UI.
+int takeSnapshots(const juce::File& folder)
+{
+    using Tab = SteganographyEditor::Tab;
+    const auto makeQuietMusic = [](double fs) { auto audio = makeMusic((int)fs * 45, 1, fs); audio.applyGain(0.35f); return audio; };
+    const auto music = makeQuietMusic(48000.0);
+    const auto picture = makePicture();
+    const auto scratch = juce::File::getSpecialLocation(juce::File::tempDirectory).getNonexistentChildFile("SigilSnapshots", "");
+    scratch.createDirectory();
+    bool ok = true;
+    const auto save = [&](Snapshot& shot, const char* name, float scale = 1.0f) { ok = shot.save(folder.getChildFile(name), scale) && ok; };
+
+    {
+        Snapshot shot(stealth, 48000.0, 2, {});
+        save(shot, "1-empty.png");
+        shot.editor->fileDragEnter({ "lantern.png" }, 0, 0);
+        save(shot, "1b-drag-image.png");
+        shot.editor->fileDragExit({});
+        shot.editor->showManual();
+        save(shot, "1c-manual.png");
+    }
+    {
+        Snapshot shot(stealth, 44100.0, 2, picture);
+        shot.play(makeQuietMusic(44100.0));
+        save(shot, "2-stealth-44k.png");
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, picture);
+        shot.play(music);
+        save(shot, "3-boosted.png");
+        shot.editor->getSpectrogram().setBoosted(false);
+        save(shot, "3b-real-level.png");
+        shot.editor->getSpectrogram().setBoosted(true);
+        shot.editor->getSpectrogram().setColourMap(ColourMap::viridis);
+        save(shot, "3c-viridis.png");
+        shot.editor->getSpectrogram().setColourMap(ColourMap::phosphor);
+        save(shot, "3d-phosphor.png");
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, picture);
+        shot.useScale(2.0f);
+        shot.play(music);
+        save(shot, "5c-hidpi-2x.png", 2.0f);
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, picture);
+        const auto parameters = toParameters(balanced);
+        shot.editor->setTab(Tab::verify);
+        save(shot, "4-verify-idle.png");
+        shot.editor->getVerifyPanel().showResult("comi1_stego.wav", { 0.83, 2.41 }, parameters);
+        save(shot, "4b-verify-found.png");
+        shot.editor->getVerifyPanel().showResult("comi1.wav", { -0.04, 0.0 }, parameters);
+        shot.editor->setSize(theme::metrics::minWidth, theme::metrics::minHeight);
+        save(shot, "4c-verify-inconclusive-min.png");
+    }
+    {
+        Snapshot shot(stealth, 44100.0, 2, picture);
+        shot.editor->setSize(theme::metrics::minWidth, theme::metrics::minHeight);
+        shot.play(makeQuietMusic(44100.0));
+        save(shot, "5-minimum.png");
+    }
+    {
+        Snapshot shot(hd, 96000.0, 2, picture);
+        shot.editor->setSize(1920, 1080);
+        shot.play(makeMusic(96000 * 45, 1, 96000.0));
+        save(shot, "5b-large.png");
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, {});
+        const auto broken = scratch.getChildFile("damaged.png");
+        broken.replaceWithText("not an image");
+        shot.editor->filesDropped({ broken.getFullPathName() }, 0, 0);
+        save(shot, "6-invalid-image.png");
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, picture);
+        const auto surround = scratch.getChildFile("surround.wav");
+        writeWav(surround, makeNoise(6, 4096));
+        shot.editor->startOfflineRender(surround, scratch.getChildFile("out.wav"));
+        waitForTask(*shot.editor);
+        save(shot, "6b-multichannel-file.png");
+        const auto in = scratch.getChildFile("in.wav");
+        writeWav(in, makeNoise(2, 48000 * 60));
+        shot.editor->startOfflineRender(in, scratch.getChildFile("song_stego.wav"));
+        juce::Thread::sleep(100);
+        save(shot, "7-rendering.png");
+    }
+    {
+        Snapshot shot(balanced, 48000.0, 2, picture, juce::AudioProcessor::wrapperType_VST3);
+        shot.play(music);
+        save(shot, "8-plugin.png");
+    }
+    {
+        // The dialog of JUCE for the audio device, which takes its looks from ours
+        Snapshot shot(balanced, 48000.0, 2, picture);
+        struct Dialog : juce::Component { void paint(juce::Graphics& g) override { g.fillAll(findColour(juce::ResizableWindow::backgroundColourId)); } } dialog;
+        juce::AudioDeviceManager devices;
+        juce::AudioDeviceSelectorComponent selector(devices, 0, 2, 0, 2, true, false, true, false);
+        dialog.addAndMakeVisible(selector);
+        dialog.setSize(560, 480);
+        selector.setBounds(dialog.getLocalBounds());
+        const auto file = folder.getChildFile("9-audio-settings.png");
+        file.deleteFile();
+        juce::FileOutputStream stream(file);
+        ok = juce::PNGImageFormat().writeImageToStream(dialog.createComponentSnapshot(dialog.getLocalBounds()), stream) && ok;
+    }
+    scratch.deleteRecursively();
+    measurePainting();
+    return ok ? 0 : 1;
+}
+
 // For trying real tracks and codecs by hand, always with the test picture:
 //   SigilTests render <preset> <in> <out.wav>
 //   SigilTests detect <preset> <file>...
-//   SigilTests snapshot <preset> <out.png>
+//   SigilTests snapshot <preset> <out.png> [image] [audio at 48 kHz]
+//   SigilTests snapshot <folder>             Every state of the window, and the time to paint it
 int runTool(const juce::StringArray& arguments)
 {
     for (const auto& preset : { stealth, balanced, hd, dense })
@@ -1370,29 +1797,10 @@ int runTool(const juce::StringArray& arguments)
         }
         if (arguments[0] == "snapshot")
         {
-            juce::AudioProcessor::setTypeOfNextNewPlugin(juce::AudioProcessor::wrapperType_Standalone);
-            SteganographyProcessor processor;
-            setPreset(processor, preset);
-            prepare(processor, 1, 512, 44100.0);
-            processor.setMaskDirectly(makePicture());
-            const std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
-            const auto refresh = [](juce::Component& component)
-            {
-                for (auto* child : component.getChildren())
-                    if (auto* view = dynamic_cast<SpectrogramComponent*>(child))
-                        view->timerCallback();
-            };
-            auto audio = makeMusic(44100 * 10, 1, 44100.0);
-            for (int start = 0; start + 16384 <= audio.getNumSamples(); start += 16384)
-            {
-                Buffer block(audio.getArrayOfWritePointers(), 1, start, 16384);
-                processInBlocks(processor, block, 512);
-                refresh(*editor);
-            }
-            const juce::File file(arguments[2]);
-            file.deleteFile(); // The stream would append
-            juce::FileOutputStream stream(file);
-            return juce::PNGImageFormat().writeImageToStream(editor->createComponentSnapshot(editor->getLocalBounds()), stream) ? 0 : 1;
+            Snapshot shot(preset, 48000.0, 2, arguments[3].isEmpty() ? makePicture() : steganography::computeEdgeMask(juce::ImageFileFormat::loadFrom(juce::File(arguments[3]))));
+            shot.useScale(2.0f);
+            shot.play(arguments[4].isEmpty() ? makeMusic(48000 * 45, 1) : readExcerpt(juce::File(arguments[4]), 45.0));
+            return shot.save(juce::File(arguments[2]), 2.0f) ? 0 : 1;
         }
         for (int i = 2; arguments[0] == "detect" && i < arguments.size(); ++i)
         {
@@ -1410,6 +1818,8 @@ int runTool(const juce::StringArray& arguments)
 int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juce;
+    if (argc == 3 && juce::String(argv[1]) == "snapshot")
+        return takeSnapshots(juce::File::getCurrentWorkingDirectory().getChildFile(argv[2]));
     if (argc > 3)
         return runTool(juce::StringArray(argv + 1, argc - 1));
 
