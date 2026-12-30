@@ -1,8 +1,10 @@
 name: Build SIGIL DWT
 
+# A push to main updates the "continuous" pre-release. A tag such as v2.0.0 publishes a stable one.
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -20,6 +22,16 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
+
+    # Otherwise the binaries of the release would show another version.
+    - name: Check That the Tag Matches the Version
+      if: startsWith(github.ref, 'refs/tags/v')
+      shell: bash
+      run: |
+        if ! grep -qF "project(SteganographyPlugin VERSION ${GITHUB_REF_NAME#v})" CMakeLists.txt; then
+          echo "::error::The tag $GITHUB_REF_NAME does not match the version in CMakeLists.txt"
+          exit 1
+        fi
 
     - name: Install Linux Dependencies
       if: runner.os == 'Linux'
@@ -108,10 +120,14 @@ jobs:
     name: Publish Release
     needs: build
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Two runs at once could mix the tag of one with the binaries of the other.
+    concurrency: release-${{ github.ref }}
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4 # Before the downloads, since it empties the folder
+
       - name: Download Windows Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -136,13 +152,35 @@ jobs:
           cd SIGIL_DWT_macOS && zip -r ../SIGIL_DWT_macOS.zip . && cd ..
           cd SIGIL_DWT_Linux && zip -r ../SIGIL_DWT_Linux.zip . && cd ..
 
+      # The AGPLv3 requires the source of these binaries, and GitHub attaches that of the tag.
+      # Updating a release never moves a tag that already exists.
+      - name: Move the Continuous Tag
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git tag -f continuous "$GITHUB_SHA"
+          git push -f origin refs/tags/continuous
+
       - name: Update Continuous Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: continuous
           name: Continuous Build
           body: "Automated build of the latest commit on the main branch."
           prerelease: true
+          files: |
+            SIGIL_DWT_Windows.zip
+            SIGIL_DWT_macOS.zip
+            SIGIL_DWT_Linux.zip
+
+      - name: Publish Stable Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Sigil DWT ${{ github.ref_name }}
+          body: "Stable release. The source code of these binaries is attached below."
+          prerelease: false
           files: |
             SIGIL_DWT_Windows.zip
             SIGIL_DWT_macOS.zip

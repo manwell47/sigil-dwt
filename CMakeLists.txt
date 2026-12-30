@@ -9,7 +9,8 @@ cmake_minimum_required(VERSION 3.21)
 # the variable is simply ignored by non-MSVC toolchains.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(SteganographyPlugin VERSION 1.0.0)
+# The only place with the version. To publish a stable release, push the tag "v" + this number.
+project(SteganographyPlugin VERSION 2.0.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

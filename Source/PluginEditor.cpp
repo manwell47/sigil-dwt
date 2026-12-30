@@ -110,9 +110,14 @@ void ManualOverlay::paint(juce::Graphics& g)
 {
     g.fillAll(colours::scrim);
     drawPanel(g, getPanel());
+    auto title = getPanel().reduced(2 * metrics::padding, metrics::padding).removeFromTop(28);
+    const auto font = fonts::strong(fonts::heading);
     g.setColour(colours::textPrimary);
-    g.setFont(fonts::strong(fonts::heading));
-    g.drawText("Sigil DWT", getPanel().reduced(2 * metrics::padding, metrics::padding).removeFromTop(28), juce::Justification::centredLeft, false);
+    g.setFont(font);
+    g.drawText("Sigil DWT", title.removeFromLeft(fonts::widthOf(font, "Sigil DWT") + metrics::gap), juce::Justification::centredLeft, false);
+    g.setColour(colours::textMuted);
+    g.setFont(fonts::mono(fonts::body));
+    g.drawText(ProjectInfo::versionString, title, juce::Justification::centredLeft, false);
 }
 
 void ManualOverlay::resized()
