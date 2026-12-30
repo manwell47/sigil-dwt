@@ -73,7 +73,7 @@ ManualOverlay::ManualOverlay()
     
     juce::String manualContent = 
         "DWT STEGANOGRAPHY - PRO MANUAL\n\n"
-        "Welcome to the cutting-edge fusion of Discrete Wavelet Transforms (Daubechies 4) and Neural Network contour extraction.\n\n"
+        "Welcome to the cutting-edge fusion of Discrete Wavelet Transforms (Daubechies 4) and dual Sobel contour extraction.\n\n"
         "1. INGESTION:\n"
         "   Drag and drop any JPG or transparent PNG into the left canvas.\n\n"
         "2. PROCESSING:\n"
@@ -88,8 +88,8 @@ ManualOverlay::ManualOverlay()
         "   For best results, use a spectrum analyzer downstream (like FabFilter Pro-Q3) with high resolution and tilt set to 0.0dB/oct.\n\n"
         "==========================================================\n"
         "LEGAL LICENSES & ATTRIBUTIONS\n"
-        "==========================================================\n\n" +
-        steganography::OnnxWrapper::getOnnxRuntimeLegalNotice();
+        "==========================================================\n\n"
+        "Built with the JUCE framework (juce.com).\n";
 
     manualText.setFont(juce::Font("Inter", 15.0f, juce::Font::plain));
     manualText.setColour(juce::TextEditor::textColourId, juce::Colours::lightgrey);
@@ -119,7 +119,7 @@ void ManualOverlay::resized()
 
 //==============================================================================
 CanvasComponent::CanvasComponent(SteganographyProcessor& p)
-    : processor(p), threadPool(1) // 1 Worker Thread for ML inference
+    : processor(p), threadPool(1) // 1 worker thread for the mask extraction
 {
     startTimerHz(30); // 30 FPS for loading animation
 }
@@ -133,11 +133,11 @@ void CanvasComponent::paint(juce::Graphics& g)
 {
     g.fillAll(juce::Colour(0xff181818)); // Slightly darker background
 
-    // Draw the generated neural mask if available, else draw the loaded image
-    const auto& mask = processor.maskBridge.getReadBuffer();
-    if (processor.hasValidMask.load())
+    // Draw the generated mask if available, else draw the loaded image
+    const auto mask = processor.getMaskCopy();
+    if (mask.size() == 320 * 320)
     {
-        // Instead of drawing the raw image, we draw the 320x320 neural mask with our custom gradient
+        // Instead of drawing the raw image, we draw the 320x320 mask with our custom gradient
         juce::Image maskImage(juce::Image::ARGB, 320, 320, true);
         {
             juce::Image::BitmapData data(maskImage, juce::Image::BitmapData::writeOnly);
@@ -185,8 +185,8 @@ void CanvasComponent::paint(juce::Graphics& g)
         g.drawText("or click to browse files", 0, (int)cy + 18, getWidth(), 20, juce::Justification::centred, true);
     }
     
-    // Neural Network Loading Animation Overlay
-    if (isProcessingML)
+    // Loading animation overlay
+    if (isProcessingImage)
     {
         g.fillAll(juce::Colours::black.withAlpha(0.6f));
         
@@ -208,7 +208,7 @@ void CanvasComponent::paint(juce::Graphics& g)
         
         g.setColour(juce::Colours::white);
         g.setFont(juce::Font(14.0f, juce::Font::bold));
-        g.drawText("U2-NET EXTRACTING MASK...", 0, (int)cy - 10, getWidth(), 20, juce::Justification::centred, false);
+        g.drawText("EXTRACTING MASK...", 0, (int)cy - 10, getWidth(), 20, juce::Justification::centred, false);
     }
     
     // Drag & Drop Border
@@ -231,15 +231,23 @@ void CanvasComponent::resized()
 
 void CanvasComponent::timerCallback()
 {
+    // The extraction is usually over between two ticks: do not rely on seeing it run
+    const int revision = processor.maskRevision.load();
+    if (shownMaskRevision != revision)
+    {
+        shownMaskRevision = revision;
+        repaint();
+    }
+    
     bool isNowProcessing = (threadPool.getNumJobs() > 0);
     
-    if (isProcessingML != isNowProcessing)
+    if (isProcessingImage != isNowProcessing)
     {
-        isProcessingML = isNowProcessing;
+        isProcessingImage = isNowProcessing;
         repaint(); // Force repaint when state changes
     }
     
-    if (isProcessingML)
+    if (isProcessingImage)
     {
         loadingAngle += 0.2f; // Spin speed
         repaint();
@@ -266,7 +274,7 @@ void CanvasComponent::mouseDown(const juce::MouseEvent& e)
             {
                 currentImage = img;
                 repaint();
-                threadPool.addJob(new MLInferenceJob(processor, currentImage.createCopy()), true);
+                threadPool.addJob(new MaskJob(processor, currentImage.createCopy()), true);
             }
         }
     });
@@ -310,8 +318,8 @@ void CanvasComponent::filesDropped(const juce::StringArray& files, int x, int y)
                 currentImage = img;
                 repaint();
                 
-                // Launch inference on Worker Thread to prevent Audio/UI blocking
-                threadPool.addJob(new MLInferenceJob(processor, currentImage.createCopy()), true);
+                // Extract the mask on a worker thread to prevent Audio/UI blocking
+                threadPool.addJob(new MaskJob(processor, currentImage.createCopy()), true);
                 break;
             }
         }

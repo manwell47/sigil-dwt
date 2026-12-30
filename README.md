@@ -70,24 +70,16 @@ Ready-to-use binaries are compiled automatically for **Windows**, **macOS**, and
    - `C:\Program Files\Common Files\VST3`
    
    The resulting path must be `C:\Program Files\Common Files\VST3\DWT Steganography.vst3\Contents\x86_64-win\DWT Steganography.vst3`.
-   **Keep the `.dll` files that are inside `Contents\x86_64-win` together with the plugin** — `onnxruntime.dll`, `msvcp140.dll` and `vcruntime140*.dll` are hard dependencies: if Windows cannot find them next to the binary, the plugin simply refuses to load ("failed to load" in the DAW, or the standalone closes immediately).
 5. **macOS / Linux** — place the `.vst3` bundle in `/Library/Audio/Plug-Ins/VST3` or `~/.vst3` (`/usr/lib/vst3`).
-6. Alternatively, launch the standalone executable from the `Standalone` folder included in the ZIP (all required DLLs sit next to the `.exe`) to use it without a DAW.
+6. Alternatively, launch the standalone executable from the `Standalone` folder included in the ZIP to use it without a DAW.
 
-> **Windows requirements:** Windows 10 (1809 or newer) or Windows 11, **64-bit**. No Visual C++ Redistributable and no installer are needed — the runtime DLLs are shipped inside the ZIP. See [`INSTALL_WINDOWS.txt`](INSTALL_WINDOWS.txt:1) for details and troubleshooting.
+> **Windows requirements:** Windows 10 or Windows 11, **64-bit**. No Visual C++ Redistributable and no installer are needed. See [`INSTALL_WINDOWS.txt`](INSTALL_WINDOWS.txt:1) for details and troubleshooting.
 
 ---
 
 ## 🛠️ Build Instructions
 
 This project uses CMake and requires **Visual Studio 2022** on Windows (or equivalent on macOS).
-The ONNX Runtime CPU build (v1.17.1) is downloaded automatically from **nuget.org** (`Microsoft.ML.OnnxRuntime`) via `FetchContent`, and the required runtime DLL / dylib / `.so` is copied next to each binary after the build, so the artefacts are self-contained.
-
-For offline builds, or to use a different ONNX Runtime, point CMake at an extracted SDK instead of downloading it:
-
-```bash
-cmake -B build -DONNXRUNTIME_DIR=/path/to/onnxruntime-win-x64-1.17.1
-```
 
 ```bash
 # Clone the repository

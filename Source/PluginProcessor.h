@@ -3,7 +3,6 @@
 #include <JuceHeader.h>
 #include "WaveletProcessor.h"
 #include "LockFreeBridge.h"
-#include "OnnxWrapper.h"
 #include "OscillatorBank.h"
 
 class SteganographyProcessor  : public juce::AudioProcessor
@@ -44,18 +43,17 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
     
-    // ML Interaction
-    steganography::LockFreeBridge maskBridge;
+    // Image mask
     std::atomic<bool> hasValidMask { false };
+    std::atomic<int> maskRevision { 0 }; // Changes with the mask, so that the UI knows when to repaint
     
-    // Call this from the Worker Thread
-    void processImageInference(const juce::Image& image);
+    // Extracts the contours of the image and uses them as the mask. For a background thread.
+    void processImage(const juce::Image& image);
     
-    // Call this to bypass inference and inject a mask directly (e.g., for offline rendering)
+    // Call this to inject a mask directly (e.g., for offline rendering)
     void setMaskDirectly(const std::vector<float>& newMask);
     
-    // Copy of the current mask, empty if there is none. For any thread but the audio one:
-    // maskBridge only supports a single reader.
+    // Copy of the current mask, empty if there is none. For any thread but the audio one.
     std::vector<float> getMaskCopy() const;
     
     // Spectrogram FIFO for the UI (Interleaved: Dry, Wet, Dry, Wet)
@@ -69,7 +67,6 @@ private:
     int maxBlockSize = 0;
 
     steganography::WaveletProcessor waveletProcessor;
-    steganography::OnnxWrapper onnxWrapper;
     
     // DSP Buffers
     juce::AudioBuffer<float> approxBuffer;
@@ -112,6 +109,7 @@ private:
     int getBlankingSamples() const;
     
     // Concurrency / Async Image Processing
+    steganography::LockFreeBridge maskBridge; // Read ONLY by the audio thread
     // Guards currentMask and serialises the writers of maskBridge. NEVER taken by the audio thread.
     juce::CriticalSection maskLock;
     std::vector<float> currentMask;

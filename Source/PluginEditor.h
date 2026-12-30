@@ -9,20 +9,20 @@
 class SteganographyProcessor;
 
 /**
- * @class MLInferenceJob
- * @brief juce::ThreadPoolJob that runs the ONNX inference on a background thread.
+ * @class MaskJob
+ * @brief juce::ThreadPoolJob that turns an image into a mask on a background thread.
  */
-class MLInferenceJob : public juce::ThreadPoolJob
+class MaskJob : public juce::ThreadPoolJob
 {
 public:
-    MLInferenceJob(SteganographyProcessor& p, juce::Image img)
-        : ThreadPoolJob("ONNX Inference Job"), processor(p), image(img)
+    MaskJob(SteganographyProcessor& p, juce::Image img)
+        : ThreadPoolJob("Mask Job"), processor(p), image(img)
     {
     }
 
     JobStatus runJob() override
     {
-        processor.processImageInference(image);
+        processor.processImage(image);
         return jobHasFinished;
     }
 
@@ -72,8 +72,9 @@ private:
     juce::Image currentImage;
     juce::ThreadPool threadPool;
     
-    bool isProcessingML = false;
+    bool isProcessingImage = false;
     bool isDragActive = false;
+    int shownMaskRevision = 0;
     float loadingAngle = 0.0f;
     std::unique_ptr<juce::FileChooser> fileChooser;
     

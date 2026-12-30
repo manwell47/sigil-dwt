@@ -1,6 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include <BinaryData.h>
+#include "EdgeMask.h"
 
 SteganographyProcessor::SteganographyProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
@@ -14,11 +14,7 @@ SteganographyProcessor::SteganographyProcessor()
                        ), treeState(*this, nullptr, "PARAMETERS", createParameterLayout())
 #endif
 {
-    // The mask size depends on the neural network output (U2-Net is 320x320 = 102400)
-    maskBridge.allocate(320 * 320);
-    
-    // Load ONNX model from BinaryData
-    onnxWrapper.loadModel(BinaryData::model_onnx, BinaryData::model_onnxSize);
+    maskBridge.allocate(steganography::edgeMaskSize * steganography::edgeMaskSize);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout SteganographyProcessor::createParameterLayout()
@@ -350,14 +346,9 @@ bool SteganographyProcessor::synthesise (float* output, int numSamples)
     return audible;
 }
 
-void SteganographyProcessor::processImageInference(const juce::Image& image)
+void SteganographyProcessor::processImage(const juce::Image& image)
 {
-    // Called by the Worker Thread
-    const auto mask = onnxWrapper.processImage(image);
-    if (mask.empty())
-        return;
-    
-    setMaskDirectly(mask);
+    setMaskDirectly(steganography::computeEdgeMask(image));
     // The image is part of the saved state: let the host know there is something to save
     updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true));
 }
@@ -373,6 +364,7 @@ void SteganographyProcessor::setMaskDirectly(const std::vector<float>& newMask)
     std::copy(newMask.begin(), newMask.end(), writeBuffer.begin());
     maskBridge.swapWriteBuffer();
     hasValidMask.store(true);
+    ++maskRevision;
 }
 
 void SteganographyProcessor::clearMask()
@@ -383,6 +375,7 @@ void SteganographyProcessor::clearMask()
     std::fill(writeBuffer.begin(), writeBuffer.end(), 0.0f);
     maskBridge.swapWriteBuffer();
     hasValidMask.store(false);
+    ++maskRevision;
 }
 
 std::vector<float> SteganographyProcessor::getMaskCopy() const

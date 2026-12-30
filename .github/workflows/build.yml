@@ -71,24 +71,6 @@ jobs:
 
         Copy-Item "INSTALL_WINDOWS.txt" "$out" -Force
 
-        # A package without the ONNX Runtime / VC++ runtime DLLs cannot be loaded
-        # by Windows at all, so verify that the artefacts are self-contained.
-        $required = @(
-          "Standalone/DWT Steganography.exe",
-          "Standalone/onnxruntime.dll",
-          "Standalone/vcruntime140.dll",
-          "Standalone/msvcp140.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/DWT Steganography.vst3",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/onnxruntime.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/vcruntime140.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/msvcp140.dll"
-        )
-        $missing = $required | Where-Object { -not (Test-Path (Join-Path $out $_)) }
-        if ($missing) {
-          Write-Error ("Release package is incomplete, missing: " + ($missing -join ", "))
-          exit 1
-        }
-
         Get-ChildItem -Recurse "$out" | Select-Object FullName, Length | Format-Table -AutoSize
 
     - name: Archive Windows Artifacts
@@ -97,35 +79,6 @@ jobs:
       with:
         name: SIGIL_DWT_Windows
         path: dist/Windows
-
-    - name: Verify macOS/Linux Bundle
-      if: runner.os != 'Windows'
-      shell: bash
-      run: |
-        artefacts="build/SteganographyPlugin_artefacts/Release"
-        fail=0
-
-        if [ "$RUNNER_OS" = "macOS" ]; then
-          app="$artefacts/Standalone/DWT Steganography.app/Contents/MacOS"
-          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/MacOS"
-        else
-          app="$artefacts/Standalone"
-          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/x86_64-linux"
-        fi
-
-        # The binaries import libonnxruntime at load time; without it next to
-        # them the artefacts cannot be loaded at all on a user machine.
-        for dir in "$app" "$vst3"; do
-          if ! ls "$dir"/libonnxruntime.* > /dev/null 2>&1; then
-            echo "::error::libonnxruntime is missing from $dir"
-            fail=1
-          fi
-        done
-
-        if [ $fail -eq 0 ]; then
-          echo "ONNX Runtime library bundled correctly in both artefacts"
-        fi
-        exit $fail
 
     - name: Archive macOS Artifacts
       if: runner.os == 'macOS'

@@ -4,30 +4,23 @@ SIGIL DWT - Windows installation
 Requirements
 ------------
 * Windows 10 or Windows 11, 64-bit (x64).
-  OnnxRuntime 1.17 requires Windows 10 version 1809 (build 17763) or newer.
-* No installer, no Python, no Visual Studio needed:
-  every required DLL is included in this ZIP.
+* No installer and no Visual C++ Redistributable needed: the binaries do not
+  depend on any DLL other than those of Windows itself.
 
 What is inside the ZIP
 ----------------------
 Standalone\
     DWT Steganography.exe            <- standalone application
-    onnxruntime.dll                  <- AI inference engine (REQUIRED)
-    onnxruntime_providers_shared.dll
-    msvcp140.dll, vcruntime140*.dll, ...  <- C++ runtime (REQUIRED)
 
 VST3\
     DWT Steganography.vst3\          <- the plugin bundle (a FOLDER, not a file)
         Contents\x86_64-win\
             DWT Steganography.vst3
-            onnxruntime.dll          <- REQUIRED, must stay here
-            ...
 
 Standalone usage
 ----------------
 1. Extract the whole ZIP (do not run the .exe from inside the ZIP viewer).
 2. Open the "Standalone" folder and double-click "DWT Steganography.exe".
-   Keep the .dll files in the same folder as the .exe.
 
 VST3 plugin installation
 ------------------------
@@ -36,25 +29,15 @@ VST3 plugin installation
        C:\Program Files\Common Files\VST3\
    The final path must look like:
        C:\Program Files\Common Files\VST3\DWT Steganography.vst3\Contents\x86_64-win\DWT Steganography.vst3
-2. Do NOT copy only the inner "DWT Steganography.vst3" binary and do NOT
-   delete the .dll files inside "Contents\x86_64-win": Windows loads them
-   as dependencies of the plugin.
+2. Do NOT copy only the inner "DWT Steganography.vst3" binary: copy the
+   whole folder.
 3. In your DAW, rescan the VST3 folder (or restart the DAW). The plugin
    appears as "DWT Steganography" (manufacturer "Manu Amigo").
 
 Troubleshooting
 ---------------
 "Plugin failed to load" / the standalone does nothing / no window appears:
-  * Make sure the onnxruntime.dll, msvcp140.dll and vcruntime140*.dll files
-    are in the SAME folder as the binary you are loading
-    (Standalone\ for the .exe, Contents\x86_64-win\ for the VST3).
   * Check that the ZIP was fully extracted (Windows "blocked" files or
     partial extraction are common causes).
   * Right-click the ZIP -> Properties -> tick "Unblock" before extracting if
     Windows SmartScreen flagged the download.
-  * On very old Windows 10 builds (< 1809) OnnxRuntime cannot be loaded.
-    Updating Windows 10 to the latest build resolves it.
-
-Missing AI features / empty mask:
-  The plugin still works without OnnxRuntime for the Sobel edge extraction,
-  but if the window does not open at all, the DLLs above are the cause.

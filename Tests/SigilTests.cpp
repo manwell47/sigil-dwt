@@ -3,6 +3,8 @@
 #include <JuceHeader.h>
 #include <iostream>
 #include <numeric>
+#include <thread>
+#include "EdgeMask.h"
 #include "OfflineRenderer.h"
 #include "PluginProcessor.h"
 
@@ -511,7 +513,9 @@ Test stateRoundTrip("state_round_trip", [](Test& t)
     t.logMessage("state size: " + juce::String((juce::int64)withMask.getSize()) + " bytes");
 
     SteganographyProcessor restored;
+    const int revision = restored.maskRevision.load();
     restored.setStateInformation(withMask.getData(), (int)withMask.getSize());
+    t.expect(restored.maskRevision.load() != revision, "the UI must notice the new mask");
     t.expectWithinAbsoluteError(getParameter(restored, "targetFreq"), 16000.0f, 0.01f);
     t.expectWithinAbsoluteError(getParameter(restored, "intensity"), 0.75f, 1.0e-5f);
     t.expectWithinAbsoluteError(getParameter(restored, "duration"), 6.0f, 1.0e-5f);
@@ -519,7 +523,7 @@ Test stateRoundTrip("state_round_trip", [](Test& t)
     t.expect(restored.hasValidMask.load(), "mask must be restored");
 
     float maxError = 0.0f;
-    const auto& restoredMask = restored.maskBridge.getReadBuffer();
+    const auto& restoredMask = restored.getMaskCopy();
     for (size_t i = 0; i < mask.size(); ++i)
         maxError = juce::jmax(maxError, std::abs(mask[i] - restoredMask[i]));
     t.expectLessOrEqual(maxError, 1.0f / 255.0f, "mask error");
@@ -872,6 +876,131 @@ Test withoutImage("without_image", [](Test& t)
     const auto immediate = render(0), delayed = render(late);
     t.expect(energyOf(immediate) > 0.0, "the watermark must be present");
     t.expectEquals(countDifferences(immediate, delayed), 0);
+});
+
+//==============================================================================
+// None of these needs rescaling to 320x320, and the translucent colours survive premultiplied
+// alpha exactly: every OS must give the same mask, whatever its image backend.
+juce::Image makeOpaqueImage()
+{
+    juce::Image image(juce::Image::ARGB, maskSize, maskSize, true);
+    for (int y = 0; y < maskSize; ++y)
+        for (int x = 0; x < maskSize; ++x)
+        {
+            const bool disc = juce::square(x - 110) + juce::square(y - 120) < juce::square(70);
+            const bool stripe = x > 200 && (x + y) % 40 < 12;
+            image.setPixelAt(x, y, disc ? juce::Colour(230, 80, 30) : stripe ? juce::Colour(40, 160, 220)
+                                                                             : juce::Colour((juce::uint8)(y / 4), (juce::uint8)(y / 4), 60));
+        }
+    return image;
+}
+
+juce::Image makeTranslucentImage()
+{
+    juce::Image image(juce::Image::ARGB, maskSize, maskSize, true);
+    for (int y = 60; y < 260; ++y)
+        for (int x = 40; x < 280; ++x)
+        {
+            const auto colour = y < 160 ? juce::Colours::black : juce::Colours::white;
+            const int alpha = x < 120 ? 255 : (x / 20) * 15; // Solid, then steps
+            if ((x / 40 + y / 25) % 3 != 0)
+                image.setPixelAt(x, y, colour.withAlpha((juce::uint8)alpha));
+        }
+    return image;
+}
+
+juce::Image makeWideImage()
+{
+    juce::Image image(juce::Image::ARGB, maskSize, maskSize / 2, true);
+    for (int y = 0; y < image.getHeight(); ++y)
+        for (int x = 0; x < image.getWidth(); ++x)
+            image.setPixelAt(x, y, std::abs(x - 2 * y) < 30 ? juce::Colours::yellow : juce::Colour(20, 40, 90));
+    return image;
+}
+
+std::vector<juce::Image> makeReferenceImages()
+{
+    return { makeOpaqueImage(), makeTranslucentImage(), makeWideImage(), juce::Image(juce::Image::ARGB, maskSize, maskSize, true) };
+}
+
+Test edgeMask("edge_mask", [](Test& t)
+{
+    // Tests/edge_masks.gz: the masks of the reference images, in 8 bits, as they were before
+    // the extraction was moved to computeEdgeMask.
+    const juce::File file(juce::String(SIGIL_TEST_DATA) + "/edge_masks.gz");
+    juce::FileInputStream packed(file);
+    t.expect(packed.openedOk(), file.getFullPathName());
+    juce::GZIPDecompressorInputStream gzip(packed);
+
+    int index = 0;
+    for (const auto& image : makeReferenceImages())
+    {
+        const auto label = "image " + juce::String(index++);
+        const auto mask = steganography::computeEdgeMask(image);
+        std::vector<juce::uint8> expected((size_t)(maskSize * maskSize));
+        t.expectEquals(gzip.read(expected.data(), (int)expected.size()), (int)expected.size(), label);
+        t.expect(mask.size() == expected.size(), label);
+        int different = 0, largest = 0;
+        for (size_t i = 0; i < juce::jmin(mask.size(), expected.size()); ++i)
+        {
+            const int error = std::abs(juce::roundToInt(mask[i] * 255.0f) - (int)expected[i]);
+            different += error > 0 ? 1 : 0;
+            largest = juce::jmax(largest, error);
+        }
+        t.logMessage(label + ": " + juce::String(different) + " values differ, by " + juce::String(largest) + "/255 at most");
+        t.expectLessOrEqual(largest, 1, label);
+    }
+});
+
+Test edgeMaskTime("edge_mask_time", [](Test& t)
+{
+    const auto image = makeOpaqueImage().rescaled(1920, 1080);
+    double best = 1.0e9;
+    for (int run = 0; run < 5; ++run)
+    {
+        const double start = juce::Time::getMillisecondCounterHiRes();
+        const auto mask = steganography::computeEdgeMask(image);
+        best = juce::jmin(best, juce::Time::getMillisecondCounterHiRes() - start);
+        t.expect(!mask.empty());
+    }
+    t.logMessage("1920x1080 image to mask: " + juce::String(best, 1) + " ms");
+    t.expectLessThan(best, 50.0);
+});
+
+Test bridgeOrder("bridge_order", [](Test& t)
+{
+    // One writer publishes an increasing counter; the reader must never go back in time.
+    constexpr int swaps = 5000000;
+    steganography::LockFreeBridge bridge;
+    bridge.allocate(4);
+    std::atomic<bool> finished { false };
+    std::thread writer([&]
+    {
+        for (int i = 1; i <= swaps; ++i) // Exact in a float up to 2^24
+        {
+            auto& buffer = bridge.getWriteBuffer();
+            std::fill(buffer.begin(), buffer.end(), (float)i);
+            bridge.swapWriteBuffer();
+        }
+        finished.store(true);
+    });
+
+    juce::int64 reads = 0, backwards = 0, torn = 0;
+    float last = 0.0f;
+    for (bool done = false; !done; ++reads)
+    {
+        done = finished.load(); // One more read after the last swap
+        const auto& buffer = bridge.getReadBuffer();
+        const float value = buffer.front();
+        torn += value == buffer.back() ? 0 : 1;
+        backwards += value < last ? 1 : 0;
+        last = value;
+    }
+    writer.join();
+    t.logMessage(juce::String(swaps) + " swaps, " + juce::String(reads) + " reads: " + juce::String(backwards) + " backwards, " + juce::String(torn) + " torn");
+    t.expect(backwards == 0, "stale buffer");
+    t.expect(torn == 0, "buffer shared with the writer");
+    t.expectEquals(last, (float)swaps, "the last mask must arrive");
 });
 
 // Prints and never fails: CI runners are too noisy to compare times. Not part of CTest.
