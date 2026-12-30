@@ -20,13 +20,14 @@ add_subdirectory(JUCE)
 
 # Define the JUCE Plugin
 juce_add_plugin(SteganographyPlugin
-    COMPANY_NAME "Steinberg/Antigravity"
+    COMPANY_NAME "Manu Amigo"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
+    # These two codes make up the VST3 ID: changing them breaks saved projects.
     PLUGIN_MANUFACTURER_CODE Stbg
     PLUGIN_CODE Steg
     FORMATS VST3 Standalone
@@ -270,3 +271,51 @@ if(NOT WIN32)
         endif()
     endforeach()
 endif()
+
+# -----------------------------------------------------------------------------
+# Tests: `ctest --test-dir build -C Release --output-on-failure`
+# Built from the plugin sources, but without any plugin wrapper or window.
+# -----------------------------------------------------------------------------
+enable_testing()
+
+juce_add_console_app(SigilTests PRODUCT_NAME "SigilTests")
+juce_generate_juce_header(SigilTests)
+
+target_sources(SigilTests PRIVATE Tests/SigilTests.cpp ${SourceFiles})
+target_include_directories(SigilTests PRIVATE Source "${ORT_INCLUDE_DIR}")
+
+target_compile_definitions(SigilTests PRIVATE
+    JucePlugin_Name="DWT Steganography"
+    JucePlugin_IsMidiEffect=0
+    JucePlugin_IsSynth=0
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0)
+
+target_link_libraries(SigilTests PRIVATE
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_gui_extra
+    BinaryData
+    "${ORT_LINK_LIB}")
+
+if(WIN32)
+    add_custom_command(TARGET SigilTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${ORT_RUNTIME_LIBS} $<TARGET_FILE_DIR:SigilTests>
+        VERBATIM)
+else()
+    set_property(TARGET SigilTests APPEND PROPERTY BUILD_RPATH "${_ort_rpath}")
+    add_custom_command(TARGET SigilTests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${ORT_RUNTIME_LIBS} "$<TARGET_FILE_DIR:SigilTests>/${ORT_RUNTIME_FILENAME}"
+        VERBATIM)
+endif()
+
+foreach(_test
+        block_sizes oversized_block six_channel_block
+        six_channel_file export_twice cancel_keeps_file errors_keep_files no_initial_sweep
+        state_round_trip state_corrupt
+        dwt_reconstruction transparency)
+    add_test(NAME ${_test} COMMAND SigilTests ${_test})
+    set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+endforeach()

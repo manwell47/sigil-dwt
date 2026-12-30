@@ -1,117 +1,57 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "OfflineRenderer.h"
 
+// Works on copies of the settings, so it never touches the live processor.
 class OfflineRenderThread : public juce::ThreadWithProgressWindow
 {
 public:
-    OfflineRenderThread(SteganographyProcessor& p, const juce::File& in, const juce::File& out)
+    OfflineRenderThread(SteganographyProcessor& p, const juce::File& in, const juce::File& out, std::function<void()> finished)
         : juce::ThreadWithProgressWindow("Rendering Offline...", true, true),
-          processor(p), inFile(in), outFile(out)
+          inFile(in), outFile(out), mask(p.getMaskCopy()), onFinished(std::move(finished))
     {
+        parameters.targetFreq = p.treeState.getRawParameterValue("targetFreq")->load();
+        parameters.intensity  = p.treeState.getRawParameterValue("intensity")->load();
+        parameters.duration   = p.treeState.getRawParameterValue("duration")->load();
+        parameters.blanking   = p.treeState.getRawParameterValue("blanking")->load();
+    }
+
+    ~OfflineRenderThread() override
+    {
+        stopThread(10000); // Before the members used by run() go away
     }
 
     void run() override
     {
         setProgress(-1.0);
-        setStatusMessage("Initializing Audio Formats...");
+        setStatusMessage("Initializing...");
 
-        juce::AudioFormatManager formatManager;
-        formatManager.registerBasicFormats();
+        result = steganography::renderFile(inFile, outFile, parameters, mask,
+            [this](double progress) {
+                setProgress(progress);
+                setStatusMessage("Rendering... " + juce::String(juce::roundToInt(progress * 100.0)) + "%");
+            },
+            [this] { return threadShouldExit(); });
+    }
 
-        std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(inFile));
-        if (reader == nullptr)
-        {
-            juce::MessageManager::callAsync([]() {
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Error", "Could not open input audio file.");
-            });
-            return;
-        }
+    void threadComplete(bool userPressedCancel) override
+    {
+        if (result.wasOk())
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "Render complete", "Saved to:\n" + outFile.getFullPathName());
+        else if (!userPressedCancel)
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Render failed", result.getErrorMessage());
 
-        juce::WavAudioFormat wavFormat;
-        std::unique_ptr<juce::OutputStream> outStream(new juce::FileOutputStream(outFile));
-        std::unique_ptr<juce::AudioFormatWriter> writer(wavFormat.createWriterFor(
-            outStream,
-            juce::AudioFormatWriterOptions()
-                .withSampleRate(reader->sampleRate)
-                .withNumChannels((int)reader->numChannels)
-                .withBitsPerSample(32)
-                .withSampleFormat(juce::AudioFormatWriterOptions::SampleFormat::floatingPoint)
-        ));
-
-        if (writer == nullptr)
-        {
-            juce::MessageManager::callAsync([]() {
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Error", "Could not create output audio file.");
-            });
-            return;
-        }
-
-        // Create temporary processor and copy settings
-        SteganographyProcessor tempProcessor;
-        
-        // Ensure the internal sample rate and block size are set properly so getSampleRate() returns the correct value
-        tempProcessor.setPlayConfigDetails(reader->numChannels, reader->numChannels, reader->sampleRate, 512);
-        
-        // Call prepareToPlay FIRST, because it calls maskBridge.allocate() which erases the mask!
-        tempProcessor.prepareToPlay(reader->sampleRate, 512);
-        
-        tempProcessor.treeState.getParameter("targetFreq")->setValue(processor.treeState.getParameter("targetFreq")->getValue());
-        tempProcessor.treeState.getParameter("intensity")->setValue(processor.treeState.getParameter("intensity")->getValue());
-        tempProcessor.treeState.getParameter("duration")->setValue(processor.treeState.getParameter("duration")->getValue());
-        tempProcessor.treeState.getParameter("blanking")->setValue(processor.treeState.getParameter("blanking")->getValue());
-        
-        // Now it is safe to inject the mask
-        tempProcessor.setMaskDirectly(processor.maskBridge.getReadBuffer());
-
-        // Ensure the buffer matches the processor's output channels to avoid memory corruption
-        int numOutChans = tempProcessor.getTotalNumOutputChannels();
-        juce::AudioBuffer<float> buffer(juce::jmax((int)reader->numChannels, numOutChans), 512);
-        juce::MidiBuffer midi;
-
-        int64 totalSamples = reader->lengthInSamples;
-        int64 samplesProcessed = 0;
-
-        while (samplesProcessed < totalSamples)
-        {
-            if (threadShouldExit())
-                break;
-
-            int numSamples = (int)juce::jmin((int64)512, totalSamples - samplesProcessed);
-            
-            buffer.clear();
-            reader->read(&buffer, 0, numSamples, samplesProcessed, true, true);
-
-            // Ensure we process an EVEN number of samples because WaveletProcessor downsamples by 2!
-            // If numSamples is odd, we process one extra sample of silence (which was cleared above)
-            int processSamples = numSamples;
-            if (processSamples % 2 != 0)
-                processSamples++;
-
-            // Create a sub-buffer of exactly processSamples to avoid processing trailing garbage
-            juce::AudioBuffer<float> processBuffer(buffer.getArrayOfWritePointers(), buffer.getNumChannels(), processSamples);
-            tempProcessor.processBlock(processBuffer, midi);
-
-            // Write ONLY the exact numSamples back to the file
-            writer->writeFromAudioSampleBuffer(buffer, 0, numSamples);
-
-            samplesProcessed += numSamples;
-            setProgress(samplesProcessed / (double)totalSamples);
-            setStatusMessage("Rendering... " + juce::String(juce::roundToInt((samplesProcessed / (double)totalSamples) * 100.0)) + "%");
-        }
-        
-        tempProcessor.releaseResources();
-        
-        if (threadShouldExit())
-        {
-            writer.reset();
-            outFile.deleteFile();
-        }
+        const auto finished = onFinished;
+        finished(); // Deletes this object
     }
 
 private:
-    SteganographyProcessor& processor;
     juce::File inFile;
     juce::File outFile;
+    steganography::RenderParameters parameters;
+    std::vector<float> mask;
+    std::function<void()> onFinished;
+    juce::Result result = juce::Result::fail("The render did not finish.");
 };
 
 //==============================================================================
@@ -525,7 +465,7 @@ void SteganographyEditor::startOfflineRender()
 {
     if (!audioProcessor.hasValidMask.load())
     {
-        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "Wait", "Please wait for the image analysis to complete before rendering.");
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::InfoIcon, "No image yet", "Load an image first. If you have just loaded one, wait until its analysis finishes.");
         return;
     }
 
@@ -549,8 +489,9 @@ void SteganographyEditor::startOfflineRender()
                 auto outFile = fcSave.getResult();
                 if (outFile != juce::File())
                 {
-                    auto* thread = new OfflineRenderThread(audioProcessor, inFile, outFile);
-                    thread->launchThread();
+                    offlineRender = std::make_unique<OfflineRenderThread>(audioProcessor, inFile, outFile,
+                                                                          [this] { offlineRender.reset(); });
+                    offlineRender->launchThread();
                 }
             });
         }

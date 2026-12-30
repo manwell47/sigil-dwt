@@ -54,7 +54,12 @@ SteganographyProcessor::~SteganographyProcessor()
 void SteganographyProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     // Initialize DSP Modules
+    maxBlockSize = samplesPerBlock;
     waveletProcessor.prepareToPlay(sampleRate, samplesPerBlock, getTotalNumOutputChannels());
+    
+    // Allocate here so that the audio thread never has to
+    approxBuffer.setSize(getTotalNumOutputChannels(), (samplesPerBlock + 1) / 2);
+    detailBuffer.setSize(getTotalNumOutputChannels(), (samplesPerBlock + 1) / 2);
     
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
@@ -111,6 +116,21 @@ void SteganographyProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 {
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
+    
+    if (maxBlockSize <= 0)
+        return; // Not prepared
+    
+    // Some hosts exceed the block size announced in prepareToPlay
+    for (int start = 0; start < buffer.getNumSamples(); start += maxBlockSize)
+    {
+        juce::AudioBuffer<float> chunk(buffer.getArrayOfWritePointers(), buffer.getNumChannels(), start,
+                                       juce::jmin(maxBlockSize, buffer.getNumSamples() - start));
+        processChunk(chunk);
+    }
+}
+
+void SteganographyProcessor::processChunk (juce::AudioBuffer<float>& buffer)
+{
     auto totalNumInputChannels  = getTotalNumInputChannels();
     auto totalNumOutputChannels = getTotalNumOutputChannels();
 
@@ -271,31 +291,42 @@ void SteganographyProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
 void SteganographyProcessor::processImageInference(const juce::Image& image)
 {
     // Called by the Worker Thread
-    auto mask = onnxWrapper.processImage(image);
-    if (!mask.empty())
-    {
-        auto& writeBuffer = maskBridge.getWriteBuffer();
-        if (writeBuffer.size() >= mask.size())
-        {
-            std::copy(mask.begin(), mask.end(), writeBuffer.begin());
-            maskBridge.swapWriteBuffer();
-            hasValidMask.store(true);
-        }
-    }
+    const auto mask = onnxWrapper.processImage(image);
+    if (mask.empty())
+        return;
+    
+    setMaskDirectly(mask);
+    // The image is part of the saved state: let the host know there is something to save
+    updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true));
 }
 
 void SteganographyProcessor::setMaskDirectly(const std::vector<float>& newMask)
 {
-    if (!newMask.empty())
-    {
-        auto& writeBuffer = maskBridge.getWriteBuffer();
-        if (writeBuffer.size() >= newMask.size())
-        {
-            std::copy(newMask.begin(), newMask.end(), writeBuffer.begin());
-            maskBridge.swapWriteBuffer();
-            hasValidMask.store(true);
-        }
-    }
+    const juce::ScopedLock lock(maskLock);
+    auto& writeBuffer = maskBridge.getWriteBuffer();
+    if (newMask.empty() || newMask.size() > writeBuffer.size())
+        return;
+
+    currentMask = newMask;
+    std::copy(newMask.begin(), newMask.end(), writeBuffer.begin());
+    maskBridge.swapWriteBuffer();
+    hasValidMask.store(true);
+}
+
+void SteganographyProcessor::clearMask()
+{
+    const juce::ScopedLock lock(maskLock);
+    currentMask.clear();
+    auto& writeBuffer = maskBridge.getWriteBuffer();
+    std::fill(writeBuffer.begin(), writeBuffer.end(), 0.0f);
+    maskBridge.swapWriteBuffer();
+    hasValidMask.store(false);
+}
+
+std::vector<float> SteganographyProcessor::getMaskCopy() const
+{
+    const juce::ScopedLock lock(maskLock);
+    return currentMask;
 }
 
 juce::AudioProcessorEditor* SteganographyProcessor::createEditor()
@@ -303,14 +334,61 @@ juce::AudioProcessorEditor* SteganographyProcessor::createEditor()
     return new SteganographyEditor (*this);
 }
 
+// State: the parameter tree plus "version" and, if there is an image, "mask"
+// (320x320 values quantised to 8 bits, compressed).
 void SteganographyProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    juce::ignoreUnused(destData);
+    auto state = treeState.copyState();
+    state.setProperty("version", 1, nullptr);
+    
+    const auto mask = getMaskCopy();
+    if (!mask.empty())
+    {
+        std::vector<juce::uint8> levels(mask.size());
+        std::transform(mask.begin(), mask.end(), levels.begin(), [](float value) {
+            return (juce::uint8)juce::roundToInt(juce::jlimit(0.0f, 1.0f, value) * 255.0f);
+        });
+        
+        juce::MemoryOutputStream compressed;
+        {
+            juce::GZIPCompressorOutputStream gzip(compressed);
+            gzip.write(levels.data(), levels.size());
+        }
+        state.setProperty("mask", compressed.getMemoryBlock(), nullptr);
+    }
+    
+    if (const auto xml = state.createXml())
+        copyXmlToBinary(*xml, destData);
 }
 
 void SteganographyProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    juce::ignoreUnused(data, sizeInBytes);
+    const auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr || !xml->hasTagName(treeState.state.getType()))
+        return; // Empty or corrupt: keep the current values
+    
+    auto state = juce::ValueTree::fromXml(*xml);
+    const juce::var maskData = state["mask"];
+    state.removeProperty("mask", nullptr);
+    state.removeProperty("version", nullptr);
+    treeState.replaceState(state);
+    
+    if (const auto* compressed = maskData.getBinaryData())
+    {
+        juce::MemoryInputStream stream(*compressed, false);
+        juce::GZIPDecompressorInputStream gzip(stream);
+        std::vector<juce::uint8> levels(320 * 320);
+        if (gzip.read(levels.data(), (int)levels.size()) == (int)levels.size())
+        {
+            std::vector<float> mask(levels.size());
+            std::transform(levels.begin(), levels.end(), mask.begin(), [](juce::uint8 level) { return level / 255.0f; });
+            setMaskDirectly(mask);
+        }
+    }
+    else
+    {
+        clearMask();
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

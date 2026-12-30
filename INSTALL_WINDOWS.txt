@@ -40,7 +40,7 @@ VST3 plugin installation
    delete the .dll files inside "Contents\x86_64-win": Windows loads them
    as dependencies of the plugin.
 3. In your DAW, rescan the VST3 folder (or restart the DAW). The plugin
-   appears as "DWT Steganography" (manufacturer "Steinberg/Antigravity").
+   appears as "DWT Steganography" (manufacturer "Manu Amigo").
 
 Troubleshooting
 ---------------

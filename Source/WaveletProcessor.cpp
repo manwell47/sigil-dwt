@@ -46,12 +46,14 @@ void WaveletProcessor::processDWT(const juce::AudioBuffer<float>& input, juce::A
     jassert(input.getNumSamples() <= maxSamples);
     int numSamples = input.getNumSamples();
     
-    // Ensure output buffers have the correct size (half the input size due to decimation)
-    int halfSize = numSamples / 2;
-    approx.setSize(input.getNumChannels(), halfSize, false, false, true);
-    detail.setSize(input.getNumChannels(), halfSize, false, false, true);
+    // Half the input size due to decimation, rounded up: an odd block yields one more output sample.
+    int halfSize = (numSamples + 1) / 2;
+    // Only the prepared channels have history state.
+    int numChannels = juce::jmin(channels, input.getNumChannels());
+    approx.setSize(numChannels, halfSize, false, false, true);
+    detail.setSize(numChannels, halfSize, false, false, true);
 
-    for (int ch = 0; ch < input.getNumChannels(); ++ch)
+    for (int ch = 0; ch < numChannels; ++ch)
     {
         convoluteAndDownsample(input.getReadPointer(ch), approx.getWritePointer(ch), detail.getWritePointer(ch), numSamples, ch);
     }
@@ -62,9 +64,10 @@ void WaveletProcessor::processIDWT(const juce::AudioBuffer<float>& approx, const
     int halfSize = approx.getNumSamples();
     int numSamples = halfSize * 2;
     
-    output.setSize(approx.getNumChannels(), numSamples, false, false, true);
+    int numChannels = juce::jmin(channels, approx.getNumChannels());
+    output.setSize(numChannels, numSamples, false, false, true);
     
-    for (int ch = 0; ch < approx.getNumChannels(); ++ch)
+    for (int ch = 0; ch < numChannels; ++ch)
     {
         upsampleAndConvolute(approx.getReadPointer(ch), detail.getReadPointer(ch), output.getWritePointer(ch), numSamples, ch);
     }

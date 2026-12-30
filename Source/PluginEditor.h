@@ -118,6 +118,7 @@ private:
     juce::ComboBox presetComboBox;
     juce::TextButton offlineRenderButton{"Offline Render..."};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    std::unique_ptr<juce::ThreadWithProgressWindow> offlineRender;
     
     juce::DropShadowEffect shadowEffect;
     

@@ -53,12 +53,20 @@ public:
     // Call this to bypass inference and inject a mask directly (e.g., for offline rendering)
     void setMaskDirectly(const std::vector<float>& newMask);
     
+    // Copy of the current mask, empty if there is none. For any thread but the audio one:
+    // maskBridge only supports a single reader.
+    std::vector<float> getMaskCopy() const;
+    
     // Spectrogram FIFO for the UI (Interleaved: Dry, Wet, Dry, Wet)
     juce::AbstractFifo spectrogramFifo { 65536 };
     std::vector<float> spectrogramData = std::vector<float>(65536, 0.0f);
     std::vector<float> spectrogramPushBuffer;
 
 private:
+    // Processes at most maxBlockSize samples
+    void processChunk (juce::AudioBuffer<float>& buffer);
+    int maxBlockSize = 0;
+
     steganography::WaveletProcessor waveletProcessor;
     steganography::OnnxWrapper onnxWrapper;
     
@@ -84,6 +92,10 @@ private:
     int getBlankingSamples() const;
     
     // Concurrency / Async Image Processing
+    // Guards currentMask and serialises the writers of maskBridge. NEVER taken by the audio thread.
+    juce::CriticalSection maskLock;
+    std::vector<float> currentMask;
+    void clearMask();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SteganographyProcessor)
 };
