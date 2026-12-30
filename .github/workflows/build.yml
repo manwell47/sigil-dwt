@@ -84,38 +84,38 @@ jobs:
         Copy-Item "INSTALL_WINDOWS.txt", "LICENSE" "$out" -Force
 
         Get-ChildItem -Recurse "$out" | Select-Object FullName, Length | Format-Table -AutoSize
+        Compress-Archive -Path "$out/*" -DestinationPath "SIGIL_DWT_Windows.zip"
 
-    - name: Archive Windows Artifacts
-      if: runner.os == 'Windows'
-      uses: actions/upload-artifact@v4
-      with:
-        name: SIGIL_DWT_Windows
-        path: dist/Windows
-
-    # Next to the binaries: a path outside their folder would change the layout of the ZIP.
-    - name: Stage License
+    # Zipped here because upload-artifact loses the execute permission and the symbolic links.
+    - name: Zip macOS and Linux Release
       if: runner.os != 'Windows'
-      run: cp LICENSE build/SteganographyPlugin_artefacts/Release/
+      run: |
+        zip_file="$PWD/SIGIL_DWT_$RUNNER_OS.zip"
+        cp LICENSE build/SteganographyPlugin_artefacts/Release/
+        cd build/SteganographyPlugin_artefacts/Release
+        zip -qry "$zip_file" LICENSE Standalone VST3
 
-    - name: Archive macOS Artifacts
-      if: runner.os == 'macOS'
+        # What the user will get must still be executable
+        unzip -q "$zip_file" -d "$RUNNER_TEMP/unzipped"
+        cd "$RUNNER_TEMP/unzipped"
+        ls -lR .
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          test -x "Standalone/DWT Steganography.app/Contents/MacOS/DWT Steganography"
+          test -x "VST3/DWT Steganography.vst3/Contents/MacOS/DWT Steganography"
+          codesign --verify --verbose "Standalone/DWT Steganography.app" "VST3/DWT Steganography.vst3"
+        else
+          test -x "Standalone/DWT Steganography"
+          test -f "VST3/DWT Steganography.vst3/Contents/x86_64-linux/DWT Steganography.so"
+        fi
+
+    - name: Upload ZIP
       uses: actions/upload-artifact@v4
       with:
-        name: SIGIL_DWT_macOS
-        path: |
-          build/SteganographyPlugin_artefacts/Release/LICENSE
-          build/SteganographyPlugin_artefacts/Release/Standalone/DWT Steganography.app
-          build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
+        name: SIGIL_DWT_${{ runner.os }}
+        path: SIGIL_DWT_${{ runner.os }}.zip
+        if-no-files-found: error
+        compression-level: 0
 
-    - name: Archive Linux Artifacts
-      if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v4
-      with:
-        name: SIGIL_DWT_Linux
-        path: |
-          build/SteganographyPlugin_artefacts/Release/LICENSE
-          build/SteganographyPlugin_artefacts/Release/Standalone
-          build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
   release:
     name: Publish Release
     needs: build
@@ -128,29 +128,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4 # Before the downloads, since it empties the folder
 
-      - name: Download Windows Artifacts
+      - name: Download the ZIP of Every System
         uses: actions/download-artifact@v4
         with:
-          name: SIGIL_DWT_Windows
-          path: SIGIL_DWT_Windows
-          
-      - name: Download macOS Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: SIGIL_DWT_macOS
-          path: SIGIL_DWT_macOS
-          
-      - name: Download Linux Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: SIGIL_DWT_Linux
-          path: SIGIL_DWT_Linux
-          
-      - name: Zip Artifacts
-        run: |
-          cd SIGIL_DWT_Windows && zip -r ../SIGIL_DWT_Windows.zip . && cd ..
-          cd SIGIL_DWT_macOS && zip -r ../SIGIL_DWT_macOS.zip . && cd ..
-          cd SIGIL_DWT_Linux && zip -r ../SIGIL_DWT_Linux.zip . && cd ..
+          pattern: SIGIL_DWT_*
+          merge-multiple: true
 
       # The AGPLv3 requires the source of these binaries, and GitHub attaches that of the tag.
       # Updating a release never moves a tag that already exists.

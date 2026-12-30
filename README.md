@@ -84,7 +84,7 @@ The same songs without a watermark never went over 0.11. Your material will give
 
 Ready-to-use binaries are compiled automatically for **Windows**, **macOS**, and **Ubuntu Linux** upon every update.
 
-1. Head to the **[Releases Page](https://github.com/manwell47/sigil-dwt/releases/tag/continuous)** in this repository.
+1. Head to the **[Releases Page](https://github.com/manwell47/sigil-dwt/releases/latest)** in this repository.
 2. Download the ZIP file for your operating system (`SIGIL_DWT_Windows.zip`, `SIGIL_DWT_macOS.zip`, or `SIGIL_DWT_Linux.zip`).
 3. Extract the ZIP **completely** (Windows: right-click → Properties → *Unblock* → Extract All before running anything).
 4. **Windows** — copy the whole `DWT Steganography.vst3` **folder** (the one containing `Contents\x86_64-win\`) into:
