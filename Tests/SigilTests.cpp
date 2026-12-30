@@ -2,6 +2,7 @@
 // crash in one of them cannot hide the result of the others.
 #include <JuceHeader.h>
 #include <iostream>
+#include <numeric>
 #include "OfflineRenderer.h"
 #include "PluginProcessor.h"
 
@@ -53,11 +54,11 @@ float getParameter(SteganographyProcessor& processor, const char* id)
     return processor.treeState.getRawParameterValue(id)->load();
 }
 
-void prepare(SteganographyProcessor& processor, int channels, int blockSize)
+void prepare(SteganographyProcessor& processor, int channels, int blockSize, double fs = sampleRate)
 {
     juce::Random::getSystemRandom().setSeed(1);
-    processor.setPlayConfigDetails(channels, channels, sampleRate, blockSize);
-    processor.prepareToPlay(sampleRate, blockSize);
+    processor.setPlayConfigDetails(channels, channels, fs, blockSize);
+    processor.prepareToPlay(fs, blockSize);
 }
 
 void processInBlocks(SteganographyProcessor& processor, Buffer& audio, int blockSize)
@@ -170,6 +171,182 @@ double bandEnergyBelow(const Buffer& audio, double maxFrequency)
     double energy = 0.0;
     for (int bin = 0; bin < (int)(maxFrequency * size / sampleRate); ++bin)
         energy += (double)data[(size_t)bin] * data[(size_t)bin];
+    return energy;
+}
+
+//==============================================================================
+// Watermark measurements
+struct Preset { const char* name; float targetFreq, intensity, duration, blanking; };
+constexpr Preset stealth  { "Stealth",  19000.0f, 0.15f, 8.0f, 6.0f };
+constexpr Preset balanced { "Balanced", 17000.0f, 0.4f,  4.0f, 3.0f };
+constexpr Preset hd       { "HD",       16000.0f, 0.75f, 6.0f, 4.0f };
+constexpr Preset dense    { "Dense",    15000.0f, 1.0f,  1.5f, 1.0f };
+
+void setPreset(SteganographyProcessor& processor, const Preset& preset)
+{
+    setParameter(processor, "targetFreq", preset.targetFreq);
+    setParameter(processor, "intensity", preset.intensity);
+    setParameter(processor, "duration", preset.duration);
+    setParameter(processor, "blanking", preset.blanking);
+}
+
+// Ring, frame, diagonal and bars of different widths, on black with silent edges.
+std::vector<float> makePicture()
+{
+    std::vector<float> mask((size_t)(maskSize * maskSize), 0.0f);
+    const auto stroke = [](float distance, float halfWidth) { return juce::jlimit(0.0f, 1.0f, halfWidth + 0.5f - std::abs(distance)); };
+    for (int y = 0; y < maskSize; ++y)
+        for (int x = 2; x < maskSize - 2; ++x)
+        {
+            const auto fx = (float)x, fy = (float)y;
+            float value = stroke(std::hypot(fx - 85.0f, fy - 95.0f) - 55.0f, 6.0f);
+            value = juce::jmax(value, stroke(juce::jmax(std::abs(fx - 230.0f), std::abs(fy - 95.0f)) - 55.0f, 5.0f));
+            if (y > 180 && y < 300)
+            {
+                value = juce::jmax(value, stroke((fx - 40.0f) - (fy - 180.0f), 7.0f));
+                value = juce::jmax(value, 0.7f * stroke(fx - 200.0f, 4.0f), stroke(fx - 230.0f, 8.0f), 0.5f * stroke(fx - 275.0f, 14.0f));
+            }
+            mask[(size_t)(y * maskSize + x)] = value;
+        }
+    return mask;
+}
+
+std::vector<float> blurred(const std::vector<float>& mask, float sigma)
+{
+    constexpr int radius = 5;
+    auto source = mask;
+    for (int stepX : { 1, 0 })
+    {
+        std::vector<float> result(source.size());
+        for (int y = 0; y < maskSize; ++y)
+            for (int x = 0; x < maskSize; ++x)
+            {
+                float sum = 0.0f, weights = 0.0f;
+                for (int k = -radius; k <= radius; ++k)
+                {
+                    const float weight = std::exp(-0.5f * (float)(k * k) / (sigma * sigma));
+                    const int px = juce::jlimit(0, maskSize - 1, x + k * stepX), py = juce::jlimit(0, maskSize - 1, y + k * (1 - stepX));
+                    sum += weight * source[(size_t)(py * maskSize + px)];
+                    weights += weight;
+                }
+                result[(size_t)(y * maskSize + x)] = sum / weights;
+            }
+        source = std::move(result);
+    }
+    return source;
+}
+
+// The band agreed for M1, written independently from the code under test.
+double expectedTop(double base, double fs) { return juce::jmin(base + 5000.0, 0.49 * fs); }
+double expectedLow(double base, double fs) { return juce::jmin(base, expectedTop(base, fs) - 2000.0); }
+
+// Pearson correlation between the square root of the STFT magnitude (Hann 2048, hop 256),
+// sampled where every pixel should be, and the mask blurred with sigma 1.2.
+double measureLegibility(const Buffer& mark, const std::vector<float>& mask, const Preset& preset, double fs)
+{
+    constexpr int order = 11, size = 1 << order, hop = 256;
+    juce::dsp::FFT fft(order);
+    juce::dsp::WindowingFunction<float> window((size_t)size, juce::dsp::WindowingFunction<float>::hann, false);
+    const auto reference = blurred(mask, 1.2f);
+    const double low = expectedLow(preset.targetFreq, fs), top = expectedTop(preset.targetFreq, fs);
+    const int samplesPerColumn = (int)(fs * preset.duration / maskSize);
+
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    std::vector<float> data((size_t)size * 2);
+    for (int x = 0; x < maskSize; ++x)
+    {
+        const int start = juce::roundToInt((double)x * samplesPerColumn / hop) * hop - size / 2;
+        std::fill(data.begin(), data.end(), 0.0f);
+        for (int i = 0; i < size; ++i)
+            if (start + i >= 0 && start + i < mark.getNumSamples())
+                data[(size_t)i] = mark.getSample(0, start + i);
+        window.multiplyWithWindowingTable(data.data(), (size_t)size);
+        fft.performFrequencyOnlyForwardTransform(data.data());
+        for (int y = 0; y < maskSize; ++y)
+        {
+            const double frequency = top - (top - low) * y / (maskSize - 1);
+            const double a = std::sqrt(data[(size_t)juce::jlimit(0, size / 2, juce::roundToInt(frequency * size / fs))]);
+            const double b = reference[(size_t)(y * maskSize + x)];
+            sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b;
+        }
+    }
+    constexpr double n = maskSize * maskSize;
+    return (n * sab - sa * sb) / std::sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
+}
+
+double legibilityInSilence(const Preset& preset, double fs)
+{
+    const auto mask = makePicture();
+    SteganographyProcessor processor;
+    setPreset(processor, preset);
+    prepare(processor, 1, 512, fs);
+    processor.setMaskDirectly(mask);
+    Buffer audio(1, (int)(fs * preset.duration) + 2048);
+    audio.clear();
+    processInBlocks(processor, audio, 512);
+    return measureLegibility(audio, mask, preset, fs);
+}
+
+// Averaged power spectrum (Hann, 50 % overlap) of the first channel.
+std::vector<double> powerSpectrum(const Buffer& audio, int order)
+{
+    const int size = 1 << order;
+    juce::dsp::FFT fft(order);
+    juce::dsp::WindowingFunction<float> window((size_t)size, juce::dsp::WindowingFunction<float>::hann, false);
+    std::vector<double> power((size_t)(size / 2 + 1), 0.0);
+    std::vector<float> data((size_t)size * 2);
+    for (int start = 0; start + size <= audio.getNumSamples(); start += size / 2)
+    {
+        std::fill(data.begin(), data.end(), 0.0f);
+        std::copy_n(audio.getReadPointer(0, start), size, data.begin());
+        window.multiplyWithWindowingTable(data.data(), (size_t)size);
+        fft.performFrequencyOnlyForwardTransform(data.data());
+        for (size_t bin = 0; bin < power.size(); ++bin)
+            power[bin] += (double)data[bin] * data[bin];
+    }
+    return power;
+}
+
+double peakFrequency(const Buffer& audio, double fs)
+{
+    const auto power = powerSpectrum(audio, 14);
+    return (double)(std::max_element(power.begin(), power.end()) - power.begin()) * fs / (1 << 14);
+}
+
+// Energy of `audio` below `frequency`, relative to its total energy.
+double residueBelow(const Buffer& audio, double frequency, double fs)
+{
+    const auto power = powerSpectrum(audio, 14);
+    const auto split = power.begin() + (int)(frequency * (1 << 14) / fs);
+    const double below = std::accumulate(power.begin(), split, 0.0);
+    return 10.0 * std::log10(below / (below + std::accumulate(split, power.end(), 0.0)));
+}
+
+// Noise that jumps between loud and quiet every 3001 samples.
+Buffer makeSteppedNoise(int channels, int samples)
+{
+    constexpr float gains[] = { 1.0f, 0.1f, 0.5f, 0.02f, 0.8f };
+    auto audio = makeNoise(channels, samples, 0.5f);
+    for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < samples; ++i)
+            audio.setSample(ch, i, audio.getSample(ch, i) * gains[(i / 3001) % 5]);
+    return audio;
+}
+
+Buffer subtract(const Buffer& a, const Buffer& b)
+{
+    Buffer result(a);
+    for (int ch = 0; ch < a.getNumChannels(); ++ch)
+        result.addFrom(ch, 0, b, ch, 0, a.getNumSamples(), -1.0f);
+    return result;
+}
+
+double energyOf(const Buffer& audio)
+{
+    double energy = 0.0;
+    for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+        for (int i = 0; i < audio.getNumSamples(); ++i)
+            energy += (double)audio.getSample(ch, i) * audio.getSample(ch, i);
     return energy;
 }
 
@@ -437,6 +614,294 @@ Test transparency("transparency", [](Test& t)
             t.expectWithinAbsoluteError(change, 0.0, 0.01);
         }
     }
+});
+
+//==============================================================================
+Test bandBelowNyquist("band_below_nyquist", [](Test& t)
+{
+    // One lit row at a time: the watermark is a pure tone at the frequency of that row.
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+        for (float base : { 10000.0f, 16000.0f, 19000.0f, 20500.0f, 22000.0f })
+            for (int row : { 0, 100, 319 })
+            {
+                std::vector<float> mask((size_t)(maskSize * maskSize), 0.0f);
+                std::fill_n(mask.begin() + row * maskSize, maskSize, 1.0f);
+                SteganographyProcessor processor;
+                setPreset(processor, { "", base, 1.0f, 1.0f, 0.0f });
+                prepare(processor, 1, 512, fs);
+                processor.setMaskDirectly(mask);
+                Buffer audio(1, 16384);
+                audio.clear();
+                processInBlocks(processor, audio, 512);
+
+                const double top = expectedTop(base, fs), low = expectedLow(base, fs);
+                const auto label = juce::String(fs) + " Hz, base " + juce::String(base) + ", row " + juce::String(row);
+                t.expectWithinAbsoluteError(peakFrequency(audio, fs), top - (top - low) * row / 319.0, 5.0, label);
+                t.expectLessThan(peakFrequency(audio, fs), 0.49 * fs + 5.0, label);
+            }
+});
+
+Test legibility("legibility", [](Test& t)
+{
+    // Measured with the engine of commit 7e7f90b.
+    constexpr std::pair<Preset, double> baseline[] = { { stealth, 0.9120 }, { balanced, 0.9099 }, { hd, 0.9111 }, { dense, 0.8820 } };
+    double stealth48 = 0.0;
+    for (const auto& [preset, before] : baseline)
+    {
+        const double now = legibilityInSilence(preset, 48000.0);
+        t.logMessage(juce::String(preset.name) + " 48k: " + juce::String(now, 4) + " (before " + juce::String(before, 4) + ")");
+        t.expectGreaterOrEqual(now, 0.98 * before, preset.name);
+        if (preset.targetFreq == stealth.targetFreq)
+            stealth48 = now;
+    }
+    const double stealth44 = legibilityInSilence(stealth, 44100.0);
+    t.logMessage("Stealth 44.1k: " + juce::String(stealth44, 4));
+    t.expectGreaterOrEqual(stealth44, 0.95 * stealth48, "Stealth at 44.1 kHz");
+});
+
+Test blockInvariance("block_invariance", [](Test& t)
+{
+    // Crosses columns, blanking, level jumps and changes of every parameter. The changes land on
+    // multiples of 2048, a block boundary in all the partitions.
+    constexpr int segment = 16384, segments = 7;
+    const auto input = makeSteppedNoise(2, segment * segments);
+    const auto render = [&](std::vector<int> blockSizes)
+    {
+        SteganographyProcessor processor;
+        setPreset(processor, { "", 17000.0f, 0.4f, 1.0f, 0.3f });
+        prepare(processor, 2, *std::max_element(blockSizes.begin(), blockSizes.end()));
+        processor.setMaskDirectly(makePicture());
+        auto audio = input;
+        juce::MidiBuffer midi;
+        for (int position = 0, i = 0; position < audio.getNumSamples(); ++i)
+        {
+            if (position == 1 * segment) setParameter(processor, "targetFreq", 20000.0f);
+            if (position == 2 * segment) setParameter(processor, "intensity", 0.0f);
+            if (position == 3 * segment) setParameter(processor, "intensity", 1.0f);
+            if (position == 5 * segment) setParameter(processor, "duration", 1.7f);
+            const int n = blockSizes[(size_t)i % blockSizes.size()];
+            Buffer block(audio.getArrayOfWritePointers(), 2, position, n);
+            processor.processBlock(block, midi);
+            position += n;
+        }
+        return audio;
+    };
+
+    const auto reference = render({ 512 });
+    const double mark = energyOf(subtract(reference, input));
+    for (const auto& blockSizes : std::vector<std::vector<int>> { { 64 }, { 2048 }, { 1, 511 }, { 1 } })
+    {
+        const double difference = 10.0 * std::log10(energyOf(subtract(render(blockSizes), reference)) / mark + 1.0e-20);
+        const auto label = "blocks of " + juce::String(blockSizes.front()) + (blockSizes.size() > 1 ? "/" + juce::String(blockSizes.back()) : juce::String());
+        t.logMessage(label + " against 512: " + juce::String(difference, 1) + " dB relative to the watermark");
+        t.expectLessThan(difference, -90.0, label);
+    }
+});
+
+Test envelopeResidue("envelope_residue", [](Test& t)
+{
+    const auto input = makeSteppedNoise(1, (int)(sampleRate * balanced.duration));
+    for (int blockSize : { 64, 512, 2048 })
+    {
+        SteganographyProcessor processor;
+        setPreset(processor, balanced);
+        prepare(processor, 1, blockSize);
+        processor.setMaskDirectly(makePicture());
+        auto audio = input;
+        processInBlocks(processor, audio, blockSize);
+        const double residue = residueBelow(subtract(audio, input), 16000.0, sampleRate);
+        t.logMessage("block " + juce::String(blockSize) + ": " + juce::String(residue, 1) + " dBc below 16 kHz");
+        t.expectLessOrEqual(residue, -75.0, "block size " + juce::String(blockSize));
+    }
+});
+
+// Naive bank in double precision that goes through the same calls as the real one. Its
+// phases are exact, so only the samples that get compared have to be computed.
+struct ReferenceBank
+{
+    using Levels = std::array<float, maskSize>;
+
+    ReferenceBank(double fs, double low, double top, int seed) : rate(fs)
+    {
+        juce::Random random(seed);
+        for (auto& phase : phases)
+            phase = random.nextDouble() * juce::MathConstants<double>::twoPi;
+        setBand(low, top);
+    }
+
+    void setBand(double low, double top)
+    {
+        for (int row = 0; row < maskSize; ++row)
+            increments[(size_t)row] = juce::MathConstants<double>::twoPi * (top - (top - low) * row / (maskSize - 1)) / rate;
+    }
+
+    void advance(int samples)
+    {
+        for (size_t row = 0; row < phases.size(); ++row)
+            phases[row] = std::fmod(phases[row] + increments[row] * samples, juce::MathConstants<double>::twoPi);
+    }
+
+    double sample(int offset, const Levels& from, const Levels& to, double x) const
+    {
+        double sum = 0.0, power = 0.0;
+        for (size_t row = 0; row < phases.size(); ++row)
+        {
+            const double level = from[row] + x * ((double)to[row] - from[row]);
+            sum += level * std::sin(phases[row] + increments[row] * offset);
+            power += level * level;
+        }
+        return sum / std::sqrt(juce::jmax(1.0, power));
+    }
+
+    double rate;
+    std::array<double, maskSize> phases {}, increments {};
+};
+
+Test oscillatorAccuracy("oscillator_accuracy", [](Test& t)
+{
+    constexpr double fs = 44100.0;
+    constexpr int columnLength = 1102, columns = (int)(60.0 * fs / columnLength);
+    const steganography::SynthesisBand band { 19000.0, 21609.0 };
+    juce::Random phaseSeed(3), random(4);
+    steganography::OscillatorBank bank;
+    bank.prepare(fs, band, phaseSeed);
+    ReferenceBank reference(fs, band.low, band.top, 3);
+    ReferenceBank::Levels from {}, to {};
+    std::vector<float> output((size_t)columnLength);
+
+    double signal = 0.0, error = 0.0;
+    for (int column = 0; column < columns; ++column)
+    {
+        from = to;
+        for (auto& level : to)
+            level = random.nextBool() ? random.nextFloat() : 0.0f;
+        bank.startColumn(from, to);
+        bank.render(output.data(), 0, columnLength, columnLength);
+        for (int i = column % 23; i < columnLength; i += 23)
+        {
+            const double expected = reference.sample(i, from, to, (double)i / columnLength);
+            signal += expected * expected;
+            error += juce::square(output[(size_t)i] - expected);
+        }
+        reference.advance(columnLength);
+    }
+    const double snr = 10.0 * std::log10(signal / error);
+    t.logMessage("60 s against std::sin in double precision: SNR " + juce::String(snr, 1) + " dB");
+    t.expectGreaterOrEqual(snr, 60.0);
+
+    // Amplitude of single rows after 60 s in one endless column: only the maxRun resync acts.
+    for (int row : { 0, 80, 160, 240, 319 })
+    {
+        ReferenceBank::Levels single {};
+        single[(size_t)row] = 1.0f;
+        bank.prepare(fs, band, phaseSeed);
+        bank.startColumn(single, single);
+        constexpr int length = 1024, repeats = (int)(60.0 * fs / length);
+        std::vector<float> tone((size_t)length);
+        for (int i = 0; i < repeats; ++i)
+            bank.render(tone.data(), i * length, repeats * length, length);
+        // x[n-1] and x[n] give the exact amplitude of a sine of known frequency.
+        const double w = juce::MathConstants<double>::twoPi * (band.top - band.width() * row / 319.0) / fs;
+        double sum = 0.0;
+        for (size_t i = 1; i < tone.size(); ++i)
+            sum += (juce::square((double)tone[i]) + juce::square((double)tone[i - 1]) - 2.0 * std::cos(w) * tone[i] * tone[i - 1]) / juce::square(std::sin(w));
+        t.expectWithinAbsoluteError(10.0 * std::log10(sum / (length - 1)), 0.0, 0.01, "amplitude in dB, row " + juce::String(row));
+    }
+});
+
+Test oscillatorGlide("oscillator_glide", [](Test& t)
+{
+    // Frequency changes and silences at arbitrary points must not make the phases jump.
+    constexpr double fs = 48000.0;
+    juce::Random phaseSeed(5), random(6);
+    steganography::OscillatorBank bank;
+    bank.prepare(fs, { 17000.0, 22000.0 }, phaseSeed);
+    ReferenceBank reference(fs, 17000.0, 22000.0, 5);
+    ReferenceBank::Levels levels {};
+    for (auto& level : levels)
+        level = random.nextFloat();
+    bank.startColumn(levels, levels);
+
+    std::vector<float> output(3000);
+    double signal = 0.0, error = 0.0;
+    for (int change = 0; change < 300; ++change)
+    {
+        const int n = 1 + random.nextInt((int)output.size() - 1);
+        if (change % 5 == 4)
+        {
+            bank.skip(n);
+        }
+        else
+        {
+            bank.render(output.data(), 0, n, n);
+            for (int i = 0; i < n; i += 11)
+            {
+                const double expected = reference.sample(i, levels, levels, 0.0);
+                signal += expected * expected;
+                error += juce::square(output[(size_t)i] - expected);
+            }
+        }
+        reference.advance(n);
+        const auto band = steganography::SynthesisBand::forTarget(10000.0 + 12000.0 * random.nextDouble(), fs);
+        bank.setBand(band);
+        reference.setBand(band.low, band.top);
+    }
+    const double snr = 10.0 * std::log10(signal / error);
+    t.logMessage("SNR " + juce::String(snr, 1) + " dB");
+    t.expectGreaterOrEqual(snr, 60.0);
+});
+
+Test withoutImage("without_image", [](Test& t)
+{
+    // Nothing is added without an image, and one loaded later starts from its first column.
+    constexpr int late = 40960, length = 48000;
+    const auto render = [&](int loadAt)
+    {
+        SteganographyProcessor processor;
+        setPreset(processor, dense);
+        prepare(processor, 1, 512);
+        Buffer before(1, loadAt), after(1, length);
+        before.clear();
+        after.clear();
+        processInBlocks(processor, before, 512);
+        t.expectEquals(energyOf(before), 0.0, "no image, no watermark");
+        processor.setMaskDirectly(makePicture());
+        processInBlocks(processor, after, 512);
+        return after;
+    };
+    const auto immediate = render(0), delayed = render(late);
+    t.expect(energyOf(immediate) > 0.0, "the watermark must be present");
+    t.expectEquals(countDifferences(immediate, delayed), 0);
+});
+
+// Prints and never fails: CI runners are too noisy to compare times. Not part of CTest.
+Test benchmark("benchmark", [](Test& t)
+{
+    for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        for (bool withImage : { true, false })
+        {
+            const auto input = makeNoise(2, (int)(fs * 8.0) / 512 * 512);
+            double best = 1.0e9;
+            for (int run = 0; run < 3; ++run)
+            {
+                SteganographyProcessor processor;
+                prepare(processor, 2, 512, fs);
+                if (withImage)
+                    processor.setMaskDirectly(makeMask()); // Every row is lit
+                auto audio = input;
+                juce::MidiBuffer midi;
+                const double start = juce::Time::getMillisecondCounterHiRes();
+                for (int position = 0; position < audio.getNumSamples(); position += 512)
+                {
+                    Buffer block(audio.getArrayOfWritePointers(), 2, position, 512);
+                    processor.processBlock(block, midi);
+                }
+                best = juce::jmin(best, juce::Time::getMillisecondCounterHiRes() - start);
+            }
+            t.logMessage(juce::String(fs) + (withImage ? " Hz, image:    " : " Hz, no image: ")
+                         + juce::String(best / (10.0 * input.getNumSamples() / fs), 2) + " % of one core");
+        }
+    t.expect(true);
 });
 
 struct ConsoleRunner : juce::UnitTestRunner

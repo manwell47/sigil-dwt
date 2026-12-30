@@ -55,11 +55,15 @@ void SteganographyProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 {
     // Initialize DSP Modules
     maxBlockSize = samplesPerBlock;
-    waveletProcessor.prepareToPlay(sampleRate, samplesPerBlock, getTotalNumOutputChannels());
+    waveletProcessor.prepareToPlay(sampleRate, envelopeWindowSize, getTotalNumOutputChannels());
     
     // Allocate here so that the audio thread never has to
-    approxBuffer.setSize(getTotalNumOutputChannels(), (samplesPerBlock + 1) / 2);
-    detailBuffer.setSize(getTotalNumOutputChannels(), (samplesPerBlock + 1) / 2);
+    approxBuffer.setSize(getTotalNumOutputChannels(), envelopeWindowSize / 2);
+    detailBuffer.setSize(getTotalNumOutputChannels(), envelopeWindowSize / 2);
+    envelopeWindow.setSize(getTotalNumOutputChannels(), envelopeWindowSize);
+    envelopeWindow.clear();
+    envelopePosition = 0;
+    envelopeStart = envelopeEnd = measureEnvelope(); // That of silence
     
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
@@ -76,15 +80,9 @@ void SteganographyProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     smoothedIntensity.reset(sampleRate, 0.05);
     smoothedIntensity.setCurrentAndTargetValue(treeState.getRawParameterValue("intensity")->load());
     
-    for (int y = 0; y < 320; ++y)
-    {
-        phases[y] = juce::Random::getSystemRandom().nextFloat() * juce::MathConstants<float>::twoPi;
-    }
-    
-    currentColumn = 0;
-    columnAdvanceCounter = 0;
-    stateCounter = 0;
-    injectionState = InjectionState::Injecting;
+    oscillators.prepare(sampleRate, steganography::SynthesisBand::forTarget(targetFreq, sampleRate), juce::Random::getSystemRandom());
+    wetBuffer.assign((size_t)samplesPerBlock, 0.0f);
+    injectionState = InjectionState::WaitingForImage;
 }
 
 void SteganographyProcessor::releaseResources()
@@ -137,131 +135,28 @@ void SteganographyProcessor::processChunk (juce::AudioBuffer<float>& buffer)
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
-    // 1. DWT Analysis
-    waveletProcessor.processDWT(buffer, approxBuffer, detailBuffer);
-    
-    // Get High-Frequency Energy envelope for Steganographic Modulation
-    float detailEnergy = 0.0f;
-    int numChannels = detailBuffer.getNumChannels();
-    if (numChannels > 0) {
-        for (int ch = 0; ch < numChannels; ++ch) {
-            auto* detailRead = detailBuffer.getReadPointer(ch);
-            for (int i = 0; i < detailBuffer.getNumSamples(); ++i) {
-                detailEnergy += std::abs(detailRead[i]);
-            }
-        }
-        detailEnergy /= (detailBuffer.getNumSamples() * numChannels);
-    }
-    float envelope = detailEnergy + 0.05f; // floor
-
-    // We DO NOT run processIDWT here.
+    // The DWT only analyses (envelope tracking): we DO NOT run processIDWT here.
     // By keeping the original `buffer` untouched, we guarantee 100% bit-perfect audio transparency 
-    // for the dry signal. The Wavelet is now used strictly for analysis (Envelope tracking).
+    // for the dry signal.
     
-    // 3. Image Injection (Full Sample Rate)
+    // Image Injection (Full Sample Rate)
     // Synthesize the image at the native sample rate and add directly to the final buffer.
     // This entirely bypasses the Db4 aliasing issue.
-    const auto& mask = maskBridge.getReadBuffer();
-    int numSamples = buffer.getNumSamples();
+    const int numSamples = buffer.getNumSamples();
+    const bool audible = synthesise(wetBuffer.data(), numSamples);
     
-    // Pacing (Time-Stretching) dinámico e independiente del tamaño de bloque.
-    int samplesPerColumn = getSamplesPerColumn();
-    float muStep = 1.0f / (float)samplesPerColumn;
-    
-    smoothedTargetFreq.setTargetValue(treeState.getRawParameterValue("targetFreq")->load());
-    smoothedIntensity.setTargetValue(treeState.getRawParameterValue("intensity")->load());
+    applyEnvelope(buffer, wetBuffer.data());
     
     for (int i = 0; i < numSamples; ++i)
     {
-        float drySample = buffer.getSample(0, i);
-        float wetSample = 0.0f;
-        
-        float currentTargetFreq = smoothedTargetFreq.getNextValue();
-        float currentIntensity = smoothedIntensity.getNextValue();
-        
-        if (!mask.empty())
-        {
-            if (injectionState == InjectionState::Injecting)
-            {
-                if (++columnAdvanceCounter >= samplesPerColumn)
-                {
-                    columnAdvanceCounter = 0;
-                    currentColumn++;
-                    if (currentColumn >= 320)
-                    {
-                        currentColumn = 0;
-                        injectionState = InjectionState::Blanking;
-                        stateCounter = 0;
-                    }
-                }
-
-                if (injectionState == InjectionState::Injecting)
-                {
-                    int nextColumn = (currentColumn + 1) % 320;
-                    float mu = columnAdvanceCounter * muStep;
-                    
-                    float synth = 0.0f;
-                    float activePower = 0.0f;
-                    
-                    for (int y = 0; y < 320; ++y)
-                    {
-                        float p1 = mask[y * 320 + currentColumn];
-                        float p2 = mask[y * 320 + nextColumn];
-                        float pixel = p1 + mu * (p2 - p1);
-                        
-                        if (pixel > 0.01f)
-                        {
-                            synth += pixel * std::sin(phases[y]);
-                            activePower += pixel * pixel;
-                        }
-                        
-                        // Advance phases dynamically based on TargetFreq
-                        float finalFreq = currentTargetFreq + 5000.0f - (5000.0f * y / 319.0f);
-                        float phaseInc = juce::MathConstants<float>::twoPi * finalFreq / getSampleRate();
-                        phases[y] += phaseInc;
-                        if (phases[y] >= juce::MathConstants<float>::twoPi)
-                            phases[y] -= juce::MathConstants<float>::twoPi;
-                    }
-                    
-                    if (activePower > 1.0f) {
-                        synth = synth / std::sqrt(activePower);
-                    }
-                    
-                    // We multiply by 0.5f to give some headroom, and then by the APVTS intensity
-                    wetSample = synth * envelope * currentIntensity * 0.5f;
-                }
-            }
-            else if (injectionState == InjectionState::Blanking)
-            {
-                // Blanking space (silence for the watermark)
-                if (++stateCounter >= getBlankingSamples())
-                {
-                    stateCounter = 0;
-                    injectionState = InjectionState::Injecting;
-                }
-                
-                // Still advance phases to prevent discontinuities when resuming
-                for (int y = 0; y < 320; ++y)
-                {
-                    float finalFreq = currentTargetFreq + 5000.0f - (5000.0f * y / 319.0f);
-                    float phaseInc = juce::MathConstants<float>::twoPi * finalFreq / getSampleRate();
-                    phases[y] += phaseInc;
-                    if (phases[y] >= juce::MathConstants<float>::twoPi)
-                        phases[y] -= juce::MathConstants<float>::twoPi;
-                }
-            }
-        }
-        
-        // Additive energy injection + Envelope Modulation
-        for (int ch = 0; ch < totalNumOutputChannels; ++ch)
-        {
-            auto* writePtr = buffer.getWritePointer(ch);
-            writePtr[i] += wetSample;
-        }
-        
-        spectrogramPushBuffer[(size_t)(i * 2)] = drySample;
-        spectrogramPushBuffer[(size_t)(i * 2 + 1)] = wetSample;
+        spectrogramPushBuffer[(size_t)(i * 2)] = buffer.getSample(0, i);
+        spectrogramPushBuffer[(size_t)(i * 2 + 1)] = wetBuffer[(size_t)i];
     }
+    
+    // Additive energy injection
+    if (audible)
+        for (int ch = 0; ch < totalNumOutputChannels; ++ch)
+            buffer.addFrom(ch, 0, wetBuffer.data(), numSamples);
     
     // DSP processing done.
     // The signal is 100% transparent except for the injected watermark. No limiting is applied.
@@ -286,6 +181,173 @@ void SteganographyProcessor::processChunk (juce::AudioBuffer<float>& buffer)
             spectrogramFifo.finishedWrite(block1 + block2);
         }
     }
+}
+
+float SteganographyProcessor::measureEnvelope()
+{
+    waveletProcessor.processDWT(envelopeWindow, approxBuffer, detailBuffer);
+    
+    float detailEnergy = 0.0f;
+    const int numChannels = detailBuffer.getNumChannels(), numSamples = detailBuffer.getNumSamples();
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        const auto* detail = detailBuffer.getReadPointer(ch);
+        for (int i = 0; i < numSamples; ++i)
+            detailEnergy += std::abs(detail[i]);
+    }
+    return detailEnergy / (float)juce::jmax(1, numChannels * numSamples) + 0.05f; // floor
+}
+
+void SteganographyProcessor::applyEnvelope (const juce::AudioBuffer<float>& input, float* wet)
+{
+    const int numSamples = input.getNumSamples();
+    for (int done = 0; done < numSamples;)
+    {
+        const int run = juce::jmin(numSamples - done, envelopeWindowSize - envelopePosition);
+        for (int ch = 0; ch < envelopeWindow.getNumChannels(); ++ch)
+            envelopeWindow.copyFrom(ch, envelopePosition, input, ch, done, run);
+        
+        const float slope = (envelopeEnd - envelopeStart) / (float)envelopeWindowSize;
+        for (int i = 0; i < run; ++i)
+            wet[done + i] *= 0.5f * (envelopeStart + slope * (float)(envelopePosition + i)); // 0.5: headroom
+        
+        done += run;
+        envelopePosition += run;
+        if (envelopePosition == envelopeWindowSize)
+        {
+            envelopePosition = 0;
+            envelopeStart = envelopeEnd;
+            envelopeEnd = measureEnvelope();
+        }
+    }
+}
+
+void SteganographyProcessor::updateBand (float targetFreq)
+{
+    oscillators.setBand(steganography::SynthesisBand::forTarget(targetFreq, getSampleRate()));
+}
+
+void SteganographyProcessor::startImage()
+{
+    injectionState = InjectionState::Injecting;
+    currentColumn = 0;
+    columnPosition = 0;
+    
+    // Nothing is sounding: there is nothing to smooth
+    smoothedTargetFreq.setCurrentAndTargetValue(smoothedTargetFreq.getTargetValue());
+    smoothedIntensity.setCurrentAndTargetValue(smoothedIntensity.getTargetValue());
+    samplesUntilBandUpdate = 0;
+    updateBand(smoothedTargetFreq.getTargetValue());
+}
+
+void SteganographyProcessor::startColumn()
+{
+    const auto& mask = maskBridge.getReadBuffer();
+    const auto load = [&mask](auto& levels, int column)
+    {
+        for (size_t row = 0; row < levels.size(); ++row)
+        {
+            const float level = mask[row * numColumns + (size_t)column];
+            levels[row] = level > 0.01f ? level : 0.0f;
+        }
+    };
+    
+    // Within an image, start from wherever the previous column ended: if the mask has just
+    // been replaced, the new one fades in instead of clicking.
+    if (currentColumn == 0)
+        load(columnStart, 0);
+    else
+        columnStart = columnEnd;
+    load(columnEnd, (currentColumn + 1) % numColumns);
+    
+    columnLength = getSamplesPerColumn();
+    oscillators.startColumn(columnStart, columnEnd);
+}
+
+bool SteganographyProcessor::synthesise (float* output, int numSamples)
+{
+    // Between frequency updates, while the control moves
+    constexpr int bandUpdateInterval = 32;
+    
+    std::fill_n(output, numSamples, 0.0f);
+    smoothedTargetFreq.setTargetValue(treeState.getRawParameterValue("targetFreq")->load());
+    smoothedIntensity.setTargetValue(treeState.getRawParameterValue("intensity")->load());
+    const bool hasImage = hasValidMask.load();
+    bool audible = false;
+    
+    for (int done = 0; done < numSamples;)
+    {
+        int run = numSamples - done;
+        
+        if (injectionState == InjectionState::WaitingForImage)
+        {
+            if (!hasImage)
+                break;
+            startImage();
+        }
+        else if (injectionState == InjectionState::Blanking)
+        {
+            run = juce::jmin(run, getBlankingSamples() - blankingPosition);
+            if (run <= 0)
+            {
+                startImage();
+                continue;
+            }
+            oscillators.skip(run);
+            blankingPosition += run;
+            done += run;
+            continue;
+        }
+        
+        if (columnPosition == 0)
+        {
+            startColumn();
+            if (!hasImage && oscillators.isSilent())
+            {
+                injectionState = InjectionState::WaitingForImage;
+                break;
+            }
+        }
+        
+        if (samplesUntilBandUpdate == 0 && smoothedTargetFreq.isSmoothing())
+        {
+            updateBand(smoothedTargetFreq.skip(bandUpdateInterval));
+            samplesUntilBandUpdate = bandUpdateInterval;
+        }
+        
+        run = juce::jmin(run, columnLength - columnPosition);
+        if (samplesUntilBandUpdate > 0)
+        {
+            run = juce::jmin(run, samplesUntilBandUpdate);
+            samplesUntilBandUpdate -= run;
+        }
+        
+        const bool fading = smoothedIntensity.isSmoothing();
+        if (oscillators.isSilent() || (!fading && smoothedIntensity.getTargetValue() == 0.0f))
+        {
+            oscillators.skip(run);
+            smoothedIntensity.skip(run);
+        }
+        else
+        {
+            oscillators.render(output + done, columnPosition, columnLength, run);
+            smoothedIntensity.applyGain(output + done, run);
+            audible = true;
+        }
+        
+        done += run;
+        columnPosition += run;
+        if (columnPosition >= columnLength)
+        {
+            columnPosition = 0;
+            if (++currentColumn >= numColumns)
+            {
+                injectionState = InjectionState::Blanking;
+                blankingPosition = 0;
+            }
+        }
+    }
+    return audible;
 }
 
 void SteganographyProcessor::processImageInference(const juce::Image& image)

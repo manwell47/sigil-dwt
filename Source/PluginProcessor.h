@@ -4,6 +4,7 @@
 #include "WaveletProcessor.h"
 #include "LockFreeBridge.h"
 #include "OnnxWrapper.h"
+#include "OscillatorBank.h"
 
 class SteganographyProcessor  : public juce::AudioProcessor
 {
@@ -74,20 +75,39 @@ private:
     juce::AudioBuffer<float> approxBuffer;
     juce::AudioBuffer<float> detailBuffer;
     
+    // Envelope of the high frequencies. Measured in fixed windows, whatever the block size, and
+    // interpolated: the value of one window is reached at the end of the next one.
+    static constexpr int envelopeWindowSize = 512;
+    void applyEnvelope (const juce::AudioBuffer<float>& input, float* wet);
+    float measureEnvelope();
+    juce::AudioBuffer<float> envelopeWindow;
+    int envelopePosition = 0;
+    float envelopeStart = 0.0f, envelopeEnd = 0.0f;
+    
     // Limiter removed for 100% audio transparency
     
     // Spectrogram Synthesis State
-    std::array<float, 320> phases = { 0.0f };
+    static constexpr int numColumns = 320;
+    // Fills `output` with the watermark before the envelope. False if it is all silence.
+    bool synthesise (float* output, int numSamples);
+    void startImage();
+    void startColumn();
+    void updateBand (float targetFreq);
+    
+    steganography::OscillatorBank oscillators;
+    std::array<float, steganography::OscillatorBank::numRows> columnStart {}, columnEnd {};
+    std::vector<float> wetBuffer;
     juce::LinearSmoothedValue<float> smoothedTargetFreq { 17000.0f };
     juce::LinearSmoothedValue<float> smoothedIntensity { 0.1f };
 
     // Injection State (Pacing & Blanking)
-    int columnAdvanceCounter = 0;
+    enum class InjectionState { WaitingForImage, Injecting, Blanking };
+    InjectionState injectionState = InjectionState::WaitingForImage;
     int currentColumn = 0;
-    
-    enum class InjectionState { Injecting, Blanking };
-    InjectionState injectionState = InjectionState::Injecting;
-    int stateCounter = 0;
+    int columnPosition = 0;
+    int columnLength = 1; // Fixed when the column starts
+    int blankingPosition = 0;
+    int samplesUntilBandUpdate = 0;
     int getSamplesPerColumn() const;
     int getBlankingSamples() const;
     

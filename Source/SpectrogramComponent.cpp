@@ -1,5 +1,13 @@
 #include "SpectrogramComponent.h"
 
+// Where the watermark really is, which near Nyquist is not where the parameter says.
+static steganography::SynthesisBand getCurrentBand(SteganographyProcessor& processor)
+{
+    const double sampleRate = processor.getSampleRate();
+    return steganography::SynthesisBand::forTarget(processor.treeState.getRawParameterValue("targetFreq")->load(),
+                                                   sampleRate > 0.0 ? sampleRate : 44100.0);
+}
+
 SpectrogramComponent::SpectrogramComponent(SteganographyProcessor& p)
     : processor(p),
       // Use 1000 pixels wide for high-res history, 512 height
@@ -59,22 +67,23 @@ void SpectrogramComponent::paint(juce::Graphics& g)
     g.setColour(juce::Colours::grey);
     g.drawRect(getLocalBounds(), 1);
     
-    // Draw Frequency Guidelines (17kHz and 22kHz)
+    // Draw Frequency Guidelines (bottom and top of the image)
     // We cap the display at 24kHz so the graffiti is large even at 96kHz+ sample rates.
     float maxDisplayedFreq = 24000.0f;
     
-    float targetFreq = processor.treeState.getRawParameterValue("targetFreq")->load();
-    float topFreq = targetFreq + 5000.0f;
+    const auto band = getCurrentBand(processor);
+    float lowFreq = (float)band.low;
+    float topFreq = (float)band.top;
     
     g.setColour(juce::Colours::white.withAlpha(0.3f));
-    float yBot = getHeight() * (1.0f - (targetFreq / maxDisplayedFreq));
+    float yBot = getHeight() * (1.0f - (lowFreq / maxDisplayedFreq));
     float yTop = getHeight() * (1.0f - (topFreq / maxDisplayedFreq));
     
     g.drawLine(0, yBot, getWidth(), yBot, 1.0f);
     g.drawLine(0, yTop, getWidth(), yTop, 1.0f);
     
-    // Draw Sub-lines for 18, 19, 20, 21 kHz
-    for (int f = (int)targetFreq + 1000; f < (int)topFreq; f += 1000)
+    // Draw a sub-line every 1 kHz
+    for (int f = (int)lowFreq + 1000; f < (int)topFreq; f += 1000)
     {
         float yf = getHeight() * (1.0f - ((float)f / maxDisplayedFreq));
         g.drawLine(0, yf, getWidth(), yf, 1.0f);
@@ -83,7 +92,16 @@ void SpectrogramComponent::paint(juce::Graphics& g)
     g.setColour(juce::Colours::white.withAlpha(0.7f));
     g.setFont(12.0f);
     g.drawText(juce::String(topFreq / 1000.0f, 1) + " kHz", 5, (int)yTop - 15, 60, 15, juce::Justification::bottomLeft, false);
-    g.drawText(juce::String(targetFreq / 1000.0f, 1) + " kHz", 5, (int)yBot + 2, 60, 15, juce::Justification::topLeft, false);
+    g.drawText(juce::String(lowFreq / 1000.0f, 1) + " kHz", 5, (int)yBot + 2, 60, 15, juce::Justification::topLeft, false);
+    
+    if (band.isSqueezed())
+    {
+        // The sample rate has no room for the whole band: say so, and where the image went
+        g.setColour(juce::Colours::orange);
+        g.drawText("Band limited by the " + juce::String(processor.getSampleRate() / 1000.0, 1) + " kHz sample rate: "
+                       + juce::String(band.low / 1000.0, 1) + " - " + juce::String(band.top / 1000.0, 1) + " kHz",
+                   70, (int)yBot + 2, juce::jmax(0, compW - 75), 15, juce::Justification::topLeft, true);
+    }
     
     // Draw Time Scale on X-axis
     if (samplesPerColumn > 0)
@@ -136,8 +154,8 @@ void SpectrogramComponent::timerCallback()
     // The image gets vertically squashed (from 512 to compH) but X is mapped 1:1.
     float h = (float)getHeight();
     
-    // Calculate the height of the 5kHz band in SCREEN pixels
-    float h_screen = h * (5000.0f) / maxDisplayedFreq;
+    // Calculate the height of the image band in SCREEN pixels
+    float h_screen = h * (float)getCurrentBand(processor).width() / maxDisplayedFreq;
     if (h_screen < 1.0f) h_screen = 1.0f;
     
     // We want the width in SCREEN pixels to equal the height in SCREEN pixels (1:1 aspect ratio).

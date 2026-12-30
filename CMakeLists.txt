@@ -315,7 +315,9 @@ foreach(_test
         block_sizes oversized_block six_channel_block
         six_channel_file export_twice cancel_keeps_file errors_keep_files no_initial_sweep
         state_round_trip state_corrupt
-        dwt_reconstruction transparency)
+        dwt_reconstruction transparency
+        band_below_nyquist legibility block_invariance envelope_residue without_image
+        oscillator_accuracy oscillator_glide)
     add_test(NAME ${_test} COMMAND SigilTests ${_test})
     set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
 endforeach()
