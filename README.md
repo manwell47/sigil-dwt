@@ -1,6 +1,6 @@
 <div align="center">
   <br>
-  <h1>SIGIL DWT <br><sup>Audio Steganography</sup></h1>
+  <h1>SIGIL DWT <br><sup>Images in the spectrogram of your audio</sup></h1>
   <p>
     <a href="https://github.com/manwell47/sigil-dwt/releases/latest"><img src="https://img.shields.io/badge/Download-Latest_Release-00e5ff?style=for-the-badge&logo=download" alt="Download Release"></a>
     <a href="https://github.com/manwell47/sigil-dwt/actions"><img src="https://img.shields.io/github/actions/workflow/status/manwell47/sigil-dwt/build.yml?branch=main&style=for-the-badge&logo=github" alt="Build Status"></a>
@@ -9,53 +9,74 @@
     <img src="https://img.shields.io/badge/Platform-Win%20%7C%20Mac%20%7C%20Linux-0078d7.svg?style=for-the-badge" alt="Platforms">
   </p>
   <p>
-    <strong>A high-end, cross-platform commercial-grade audio steganography VST3/Standalone plugin built with C++ and JUCE.</strong>
+    <strong>A free, open-source VST3 plugin and standalone application that draws images in the high frequencies of an audio signal. Built with C++ and JUCE.</strong>
   </p>
   <br>
 </div>
 
 ![Sigil DWT Screenshot](Assets/screenshot.png)
 
-> **SIGIL DWT** allows you to inject visual data (images, typography, logos) directly into the spectral domain of an audio signal, making them visible in any downstream spectrum analyzer (such as **FabFilter Pro-Q3** or **iZotope RX**).
+> **SIGIL DWT** draws the contours of an image (photographs, typography, logos) in the spectrum of an audio signal, where any spectrogram (such as the one in **iZotope RX**) can show them.
 
-Designed with a strict mastering philosophy, SIGIL DWT operates within the safe high-frequency band (16 kHz - 22 kHz), prioritizing acoustic transparency over brute-force visual injection, thus preventing phase issues and low-end mud in your mixes.
+The image is a bank of quiet sines added on top of the audio, between 15 and 24 kHz with the factory presets. The original signal is never filtered: below that band, what comes out is what went in.
 
 ---
 
 ## ✨ Features at a Glance
 
-| 🎚️ Audio Engineering | 🖼️ Computer Vision | ⚡ Performance |
+| 🎚️ Audio | 🖼️ Image | ⚡ Performance |
 | :--- | :--- | :--- |
-| **32-Bit Float Export**: Mathematically lossless WAV export. | **Dual Sobel C++ Filter**: Extracts topological contours from Alpha & Luminance channels. | **Lock-Free Concurrency**: Rock solid audio thread without glitching. |
-| **Db4 Wavelets**: Daubechies 4 DWT for zero pre-ringing transients. | **ONNX / U2-Net**: Embedded AI salient object detection. | **Direct2D Acceleration**: 60fps Spectrogram rendering via GPU. |
-| **Phase Coherence**: Zero phase-shift below 16 kHz. | **Transparency Safe**: Accurately renders PNG logos and text outlines. | **Background Worker**: Neural net inference running entirely off the audio thread. |
+| **Additive only**: the dry signal is never filtered, delayed or limited. | **Dual Sobel filter**: contours from the luminance and alpha channels. | **Lock-free audio thread**: no locks, no allocations. |
+| **Follows the music**: the watermark rises and falls with the level of its own band. | **PNG and JPG**, with or without transparency. | **SIMD oscillator bank**: 320 sines in about 0.6 % of one core (stereo, 48 kHz, development PC). |
+| **32-bit float WAV export** (standalone). | **Honest view**: shows the watermark boosted ×30 or at its real level, and always its real level in dBFS and the headroom. | **Background work**: image analysis, export and detection never block the audio. |
 
 ---
 
-## 🚀 Key Technologies
+## 🚀 How It Works
 
-### 1. Dual Sobel Filter (Luminance + Alpha)
-Unlike naive image converters, SIGIL DWT uses a custom high-precision **Dual Sobel C++ Filter** that operates simultaneously on the Luminance channel and the Alpha channel. This ensures perfect topological extraction of both opaque photographs (JPEGs) and transparent typography/logos (PNGs) without flattening backgrounds or destroying delicate line work.
+### 1. From the image to a mask
+A **Sobel filter** runs on the luminance and on the alpha channel, and the stronger of the two gradients wins. It works for opaque photographs and for transparent logos. The result is a mask of 320 × 320 contours. There is no neural network.
 
-### 2. Discrete Wavelet Transform (Daubechies 4)
-Instead of using standard FFT/IFFT overlap-add methods that can introduce smearing and pre-ringing artifacts, the audio engine utilizes **Daubechies 4 (Db4) Discrete Wavelet Transforms (DWT)**. This allows for precise subband isolation and modulation, enabling surgically clean frequency injection with ultra-fast transient response.
+### 2. From the mask to sound
+Every row of the mask is a sine and every column a moment in time. The 320 sines are spread over up to 5 kHz above the chosen frequency. When the sample rate leaves no room for that, the band is narrowed or moved down, and the spectrogram says so.
 
-### 3. Neural Network Integration (ONNX Runtime / U2-Net)
-The plugin comes with a fully embedded [ONNX Runtime](https://onnxruntime.ai/) environment, evaluating the **U2-Net** salient object detection neural network in a background thread. While currently bypassed for raw topological accuracy via the Sobel filter, the architecture is primed for hybrid AI-driven silhouette masking.
+### 3. Level that follows the music
+A band-pass filter (Butterworth, 48 dB per octave on each side), tuned to the band of the image, measures how loud the music is there, and the watermark follows it. In silence it falls to a fixed floor: about −60 dBFS with Stealth, −52 dBFS with Balanced.
 
-### 4. Lock-Free Concurrency & Direct2D Safe Rendering
-To handle heavy real-time ML inference and 60fps Spectrogram rendering without glitching the audio thread, the architecture features a robust lock-free atomic bridge (single-producer/single-consumer double buffering) and deep image cloning (`createCopy()`) to prevent GPU-level deadlocks in Direct2D.
+### 4. Lock-free hand-over
+Masks reach the audio thread through a lock-free **triple buffer** with a single atomic index.
+
+### What it is not
+*   **It does not use wavelets.** "DWT" remains in the name for historical reasons: earlier versions measured the level of the music with a Daubechies 4 transform. That code is gone.
+*   **It does not hide data.** It is a picture that anyone with a spectrogram can see, and that a low-pass filter removes.
 
 ---
 
-## 🎛️ Mastering-Grade Presets
+## 🔍 Detection (standalone)
 
-The plugin offers a specialized preset architecture tailored for professional audio engineers:
+The **Verify** tab looks for the current image in an audio file: choose it, or drop it on the window. It needs the same image, frequency, length and blanking as when the file was rendered. It averages every repetition and gives a similarity score: 0.2 or more is a match, and anything below is *inconclusive*, which does not mean that there is no watermark.
 
-*   **🕵️ Stealth Watermark:** Ultra-low intensity and long pacing at 19kHz. Zero added hiss, creating a faint but legally provable watermark for copyright protection.
-*   **⚖️ Balanced Print:** The sweet spot at 17kHz. Legible typography acting psychoacoustically as analog high-end "air" or dither.
-*   **💎 High Definition:** Maximizes visual aesthetics at 16kHz for promotional easter-eggs, at the cost of perceptible high-end hiss.
-*   **🧱 Dense Fill:** Maximum density and rapid pacing for creative sound design transitions over noise synthesizers.
+Scores measured with one test picture on two whole songs:
+
+| Format | Stealth | Balanced | High definition |
+| :--- | :--- | :--- | :--- |
+| WAV, 32-bit float | 0.83 / 0.69 | 0.88 / 0.63 | 0.90 / 0.91 |
+| FLAC, 44.1 kHz, 16-bit | 0.75 / 0.58 | 0.90 / 0.66 | 0.91 / 0.91 |
+| AAC 256 kbps | 0.34 / 0.35 | 0.78 / 0.67 | 0.86 / 0.87 |
+| MP3 320 kbps | 0.28 / 0.33 | 0.71 / 0.72 | 0.85 / 0.85 |
+| MP3 192 kbps | 0.03 / 0.03 | 0.47 / 0.49 | 0.49 / 0.49 |
+| Opus 128 kbps | 0.07 / 0.25 | 0.47 / 0.66 | 0.69 / 0.79 |
+
+The same songs without a watermark never went over 0.11. Your material will give other figures. The score is a measure of similarity, **not legal proof** of authorship.
+
+---
+
+## 🎛️ Presets
+
+*   **🕵️ Stealth:** the quietest, from 19 kHz up, with long pauses. The hardest to hear, and the first to be lost in MP3 or Opus.
+*   **⚖️ Balanced:** from 17 kHz up. Easier to read and it survives common lossy formats, but it can be heard as a faint hiss in quiet passages.
+*   **💎 High definition:** from 16 kHz up. The clearest picture, with audible hiss.
+*   **🧱 Dense fill:** from 15 kHz up, at full intensity and with short cycles. An effect for sound design, clearly audible.
 
 ---
 
@@ -63,35 +84,27 @@ The plugin offers a specialized preset architecture tailored for professional au
 
 Ready-to-use binaries are compiled automatically for **Windows**, **macOS**, and **Ubuntu Linux** upon every update.
 
-1. Head to the **[Releases Page](https://github.com/manwell47/sigil-dwt/releases/tag/continuous)** in this repository.
+1. Head to the **[Releases Page](https://github.com/manwell47/sigil-dwt/releases/latest)** in this repository.
 2. Download the ZIP file for your operating system (`SIGIL_DWT_Windows.zip`, `SIGIL_DWT_macOS.zip`, or `SIGIL_DWT_Linux.zip`).
 3. Extract the ZIP **completely** (Windows: right-click → Properties → *Unblock* → Extract All before running anything).
 4. **Windows** — copy the whole `DWT Steganography.vst3` **folder** (the one containing `Contents\x86_64-win\`) into:
    - `C:\Program Files\Common Files\VST3`
    
    The resulting path must be `C:\Program Files\Common Files\VST3\DWT Steganography.vst3\Contents\x86_64-win\DWT Steganography.vst3`.
-   **Keep the `.dll` files that are inside `Contents\x86_64-win` together with the plugin** — `onnxruntime.dll`, `msvcp140.dll` and `vcruntime140*.dll` are hard dependencies: if Windows cannot find them next to the binary, the plugin simply refuses to load ("failed to load" in the DAW, or the standalone closes immediately).
 5. **macOS / Linux** — place the `.vst3` bundle in `/Library/Audio/Plug-Ins/VST3` or `~/.vst3` (`/usr/lib/vst3`).
-6. Alternatively, launch the standalone executable from the `Standalone` folder included in the ZIP (all required DLLs sit next to the `.exe`) to use it without a DAW.
+6. Alternatively, launch the standalone executable from the `Standalone` folder included in the ZIP to use it without a DAW.
 
-> **Windows requirements:** Windows 10 (1809 or newer) or Windows 11, **64-bit**. No Visual C++ Redistributable and no installer are needed — the runtime DLLs are shipped inside the ZIP. See [`INSTALL_WINDOWS.txt`](INSTALL_WINDOWS.txt:1) for details and troubleshooting.
+> **Windows requirements:** Windows 10 or Windows 11, **64-bit**. No Visual C++ Redistributable and no installer are needed. See [`INSTALL_WINDOWS.txt`](INSTALL_WINDOWS.txt) for details and troubleshooting.
 
 ---
 
 ## 🛠️ Build Instructions
 
 This project uses CMake and requires **Visual Studio 2022** on Windows (or equivalent on macOS).
-The ONNX Runtime CPU build (v1.17.1) is downloaded automatically from **nuget.org** (`Microsoft.ML.OnnxRuntime`) via `FetchContent`, and the required runtime DLL / dylib / `.so` is copied next to each binary after the build, so the artefacts are self-contained.
-
-For offline builds, or to use a different ONNX Runtime, point CMake at an extracted SDK instead of downloading it:
 
 ```bash
-cmake -B build -DONNXRUNTIME_DIR=/path/to/onnxruntime-win-x64-1.17.1
-```
-
-```bash
-# Clone the repository
-git clone https://github.com/manwell47/sigil-dwt.git
+# Clone the repository, with JUCE as a submodule
+git clone --recursive https://github.com/manwell47/sigil-dwt.git
 cd sigil-dwt
 
 # Create build directory
@@ -101,6 +114,9 @@ cd build
 # Generate and compile
 cmake ..
 cmake --build . --config Release
+
+# Optional: run the tests
+ctest -C Release --output-on-failure
 ```
 
 The resulting VST3 plugin can be found in `build/SteganographyPlugin_artefacts/Release/VST3/`.
@@ -109,6 +125,12 @@ The resulting VST3 plugin can be found in `build/SteganographyPlugin_artefacts/R
 
 ## 📄 License & Legal
 
-*   Code authored for SIGIL DWT is provided under the **MIT License**.
-*   **[ONNX Runtime](https://onnxruntime.ai/)**: MIT License (Microsoft Corporation).
-*   **[JUCE Framework](https://juce.com/)**: GPLv3 / Commercial License (Raw Material Software).
+Copyright (C) 2026 Manu Amigo.
+
+SIGIL DWT, both its source code and the binaries published here, is free software under the **GNU Affero General Public License, version 3 (AGPLv3)**. See [`LICENSE`](LICENSE). It comes with no warranty.
+
+*   **[JUCE 9](https://juce.com/)** (Raw Material Software) is available under the AGPLv3 or a commercial licence. This project uses it under the **AGPLv3**, so whoever distributes a modified version must also offer its source code under the AGPLv3, unless they hold a commercial JUCE licence and permission from the author of SIGIL DWT.
+*   JUCE bundles third-party code (VST3 SDK, FLAC, Ogg Vorbis, libpng, jpeglib and others) under its own licences, listed in `JUCE/LICENSE.md`.
+*   The fonts **IBM Plex Sans** and **IBM Plex Mono** (IBM Corp.) are embedded in the binaries under the SIL Open Font License 1.1. See [`Assets/fonts/OFL.txt`](Assets/fonts/OFL.txt).
+*   The colour maps **Inferno** and **Viridis** (Nathaniel Smith and Stefan van der Walt) are in the public domain (CC0).
+*   VST is a registered trademark of Steinberg Media Technologies GmbH.

@@ -1,8 +1,10 @@
 name: Build SIGIL DWT
 
+# A push to main updates the "continuous" pre-release. A tag such as v2.0.0 publishes a stable one.
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -21,6 +23,16 @@ jobs:
       with:
         submodules: recursive
 
+    # Otherwise the binaries of the release would show another version.
+    - name: Check That the Tag Matches the Version
+      if: startsWith(github.ref, 'refs/tags/v')
+      shell: bash
+      run: |
+        if ! grep -qF "project(SteganographyPlugin VERSION ${GITHUB_REF_NAME#v})" CMakeLists.txt; then
+          echo "::error::The tag $GITHUB_REF_NAME does not match the version in CMakeLists.txt"
+          exit 1
+        fi
+
     - name: Install Linux Dependencies
       if: runner.os == 'Linux'
       run: |
@@ -28,15 +40,32 @@ jobs:
         sudo apt-get install -y libasound2-dev libjack-jackd2-dev \
             libx11-dev libxinerama-dev libxext-dev libfreetype6-dev \
             libwebkit2gtk-4.1-dev libglu1-mesa-dev libcurl4-openssl-dev \
-            libxcursor-dev libxrandr-dev
+            libxcursor-dev libxrandr-dev xvfb
 
     - name: Configure CMake
+      if: runner.os != 'macOS'
       run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+    # For Intel and Apple Silicon. Without a deployment target, it would need the macOS of the runner.
+    - name: Configure CMake (macOS)
+      if: runner.os == 'macOS'
+      run: cmake -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
     - name: Build
       shell: bash
       run: |
         cmake --build build --config Release -j 4 > build_log.txt 2>&1 || (cat build_log.txt && exit 1)
+
+    # A failure here on any OS also blocks the "release" job below.
+    - name: Test
+      shell: bash
+      run: |
+        # JUCE's message manager is initialised by the tests: give Linux a virtual display.
+        if [ "$RUNNER_OS" = "Linux" ]; then
+          xvfb-run -a ctest --test-dir build -C Release --output-on-failure -j 4
+        else
+          ctest --test-dir build -C Release --output-on-failure -j 4
+        fi
 
     - name: Upload Build Log on Failure
       if: failure()
@@ -58,120 +87,99 @@ jobs:
         New-Item -ItemType Directory -Force -Path "$out/VST3" | Out-Null
         Copy-Item "$artefacts/VST3/DWT Steganography.vst3" "$out/VST3" -Recurse -Force
 
-        Copy-Item "INSTALL_WINDOWS.txt" "$out" -Force
-
-        # A package without the ONNX Runtime / VC++ runtime DLLs cannot be loaded
-        # by Windows at all, so verify that the artefacts are self-contained.
-        $required = @(
-          "Standalone/DWT Steganography.exe",
-          "Standalone/onnxruntime.dll",
-          "Standalone/vcruntime140.dll",
-          "Standalone/msvcp140.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/DWT Steganography.vst3",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/onnxruntime.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/vcruntime140.dll",
-          "VST3/DWT Steganography.vst3/Contents/x86_64-win/msvcp140.dll"
-        )
-        $missing = $required | Where-Object { -not (Test-Path (Join-Path $out $_)) }
-        if ($missing) {
-          Write-Error ("Release package is incomplete, missing: " + ($missing -join ", "))
-          exit 1
-        }
+        Copy-Item "INSTALL_WINDOWS.txt", "LICENSE" "$out" -Force
 
         Get-ChildItem -Recurse "$out" | Select-Object FullName, Length | Format-Table -AutoSize
+        Compress-Archive -Path "$out/*" -DestinationPath "SIGIL_DWT_Windows.zip"
 
-    - name: Archive Windows Artifacts
-      if: runner.os == 'Windows'
-      uses: actions/upload-artifact@v4
-      with:
-        name: SIGIL_DWT_Windows
-        path: dist/Windows
-
-    - name: Verify macOS/Linux Bundle
+    # Zipped here because upload-artifact loses the execute permission and the symbolic links.
+    - name: Zip macOS and Linux Release
       if: runner.os != 'Windows'
-      shell: bash
       run: |
-        artefacts="build/SteganographyPlugin_artefacts/Release"
-        fail=0
-
+        zip_file="$PWD/SIGIL_DWT_$RUNNER_OS.zip"
+        cp LICENSE build/SteganographyPlugin_artefacts/Release/
+        cd build/SteganographyPlugin_artefacts/Release
+        # JUCE does not sign the bundle of the app, and adds moduleinfo.json to the VST3 after signing it
         if [ "$RUNNER_OS" = "macOS" ]; then
-          app="$artefacts/Standalone/DWT Steganography.app/Contents/MacOS"
-          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/MacOS"
+          codesign --force --sign - "Standalone/DWT Steganography.app"
+          codesign --force --sign - "VST3/DWT Steganography.vst3"
+        fi
+        zip -qry "$zip_file" LICENSE Standalone VST3
+
+        # What the user will get must still be executable
+        unzip -q "$zip_file" -d "$RUNNER_TEMP/unzipped"
+        cd "$RUNNER_TEMP/unzipped"
+        ls -lR .
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          for bundle in "Standalone/DWT Steganography.app" "VST3/DWT Steganography.vst3"; do
+            binary="$bundle/Contents/MacOS/DWT Steganography"
+            test -x "$binary"
+            lipo "$binary" -verify_arch arm64 x86_64
+            lipo -info "$binary"
+            vtool -show-build "$binary" | grep minos
+          done
+          codesign --verify --strict --verbose "Standalone/DWT Steganography.app"
+          codesign --verify --strict --verbose "VST3/DWT Steganography.vst3"
         else
-          app="$artefacts/Standalone"
-          vst3="$artefacts/VST3/DWT Steganography.vst3/Contents/x86_64-linux"
+          test -x "Standalone/DWT Steganography"
+          test -f "VST3/DWT Steganography.vst3/Contents/x86_64-linux/DWT Steganography.so"
         fi
 
-        # The binaries import libonnxruntime at load time; without it next to
-        # them the artefacts cannot be loaded at all on a user machine.
-        for dir in "$app" "$vst3"; do
-          if ! ls "$dir"/libonnxruntime.* > /dev/null 2>&1; then
-            echo "::error::libonnxruntime is missing from $dir"
-            fail=1
-          fi
-        done
-
-        if [ $fail -eq 0 ]; then
-          echo "ONNX Runtime library bundled correctly in both artefacts"
-        fi
-        exit $fail
-
-    - name: Archive macOS Artifacts
-      if: runner.os == 'macOS'
+    - name: Upload ZIP
       uses: actions/upload-artifact@v4
       with:
-        name: SIGIL_DWT_macOS
-        path: |
-          build/SteganographyPlugin_artefacts/Release/Standalone/DWT Steganography.app
-          build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
+        name: SIGIL_DWT_${{ runner.os }}
+        path: SIGIL_DWT_${{ runner.os }}.zip
+        if-no-files-found: error
+        compression-level: 0
 
-    - name: Archive Linux Artifacts
-      if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v4
-      with:
-        name: SIGIL_DWT_Linux
-        path: |
-          build/SteganographyPlugin_artefacts/Release/Standalone
-          build/SteganographyPlugin_artefacts/Release/VST3/DWT Steganography.vst3
   release:
     name: Publish Release
     needs: build
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Two runs at once could mix the tag of one with the binaries of the other.
+    concurrency: release-${{ github.ref }}
     permissions:
       contents: write
     steps:
-      - name: Download Windows Artifacts
+      - uses: actions/checkout@v4 # Before the downloads, since it empties the folder
+
+      - name: Download the ZIP of Every System
         uses: actions/download-artifact@v4
         with:
-          name: SIGIL_DWT_Windows
-          path: SIGIL_DWT_Windows
-          
-      - name: Download macOS Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: SIGIL_DWT_macOS
-          path: SIGIL_DWT_macOS
-          
-      - name: Download Linux Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: SIGIL_DWT_Linux
-          path: SIGIL_DWT_Linux
-          
-      - name: Zip Artifacts
+          pattern: SIGIL_DWT_*
+          merge-multiple: true
+
+      # The AGPLv3 requires the source of these binaries, and GitHub attaches that of the tag.
+      # Updating a release never moves a tag that already exists.
+      - name: Move the Continuous Tag
+        if: github.ref == 'refs/heads/main'
         run: |
-          cd SIGIL_DWT_Windows && zip -r ../SIGIL_DWT_Windows.zip . && cd ..
-          cd SIGIL_DWT_macOS && zip -r ../SIGIL_DWT_macOS.zip . && cd ..
-          cd SIGIL_DWT_Linux && zip -r ../SIGIL_DWT_Linux.zip . && cd ..
+          git tag -f continuous "$GITHUB_SHA"
+          git push -f origin refs/tags/continuous
 
       - name: Update Continuous Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: continuous
           name: Continuous Build
           body: "Automated build of the latest commit on the main branch."
           prerelease: true
+          files: |
+            SIGIL_DWT_Windows.zip
+            SIGIL_DWT_macOS.zip
+            SIGIL_DWT_Linux.zip
+
+      - name: Publish Stable Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Sigil DWT ${{ github.ref_name }}
+          body: "Stable release. The source code of these binaries is attached below."
+          prerelease: false
           files: |
             SIGIL_DWT_Windows.zip
             SIGIL_DWT_macOS.zip

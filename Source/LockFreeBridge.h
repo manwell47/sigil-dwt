@@ -3,87 +3,57 @@
 #include <vector>
 #include <atomic>
 #include <array>
-#include <cassert>
 
 namespace steganography
 {
 
 /**
  * @class LockFreeBridge
- * @brief Triple-buffer for Lock-Free communication between ML Worker and Audio DSP.
- * 
- * Pre-allocates 3 buffers of the given size. 
- * The worker thread can write to a buffer and swap it atomically.
- * The audio thread reads from the latest available complete buffer without blocking.
- * 100% mutex-free.
+ * @brief Lock-free triple buffer that hands the mask over to the audio thread.
+ *
+ * One writer at a time and a SINGLE reader, the audio thread. Each side owns one buffer; the
+ * third one is in transit. Its index and whether it holds unread data live in the same atomic,
+ * so that the reader can never take back a buffer it has already returned.
  */
 class LockFreeBridge
 {
 public:
-    LockFreeBridge() 
-        : readIndex(0), writeIndex(1), dirtyIndex(2), hasNewData(false)
-    {
-    }
-
-    /**
-     * @brief Allocates the 3 underlying buffers. Must be called BEFORE audio starts.
-     */
+    /** Allocates the buffers. Must be called BEFORE audio starts. */
     void allocate(size_t bufferSize)
     {
         for (auto& buf : buffers)
-        {
             buf.assign(bufferSize, 0.0f);
-        }
     }
 
-    /**
-     * @brief Get a pointer to the current writing buffer. (Called by Worker Thread)
-     */
+    /** Buffer to fill before calling swapWriteBuffer(). (Writer) */
     std::vector<float>& getWriteBuffer()
     {
-        return buffers[writeIndex.load(std::memory_order_relaxed)];
+        return buffers[(size_t)writeIndex];
     }
 
-    /**
-     * @brief Swaps the write buffer with the dirty buffer to make it available for reading. (Called by Worker Thread)
-     */
+    /** Publishes the write buffer, replacing the previous one if it was still unread. (Writer) */
     void swapWriteBuffer()
     {
-        // Swap writeIndex and dirtyIndex atomically
-        int currentWrite = writeIndex.load(std::memory_order_relaxed);
-        int currentDirty = dirtyIndex.exchange(currentWrite, std::memory_order_acq_rel);
-        
-        writeIndex.store(currentDirty, std::memory_order_relaxed);
-        hasNewData.store(true, std::memory_order_release);
+        writeIndex = transit.exchange(writeIndex | unread, std::memory_order_acq_rel) & indexMask;
     }
 
-    /**
-     * @brief Called by the Audio Thread to grab the newest data if available.
-     * @return Reference to the latest valid buffer.
-     */
+    /** Latest published buffer. Valid until the next call. (Audio thread) */
     const std::vector<float>& getReadBuffer()
     {
-        if (hasNewData.exchange(false, std::memory_order_acquire))
-        {
-            // Swap readIndex and dirtyIndex atomically
-            int currentRead = readIndex.load(std::memory_order_relaxed);
-            int currentDirty = dirtyIndex.exchange(currentRead, std::memory_order_acq_rel);
-            
-            readIndex.store(currentDirty, std::memory_order_relaxed);
-        }
-        
-        return buffers[readIndex.load(std::memory_order_relaxed)];
+        // Only the reader clears the flag: if it is set here, it still is in the exchange.
+        if ((transit.load(std::memory_order_relaxed) & unread) != 0)
+            readIndex = transit.exchange(readIndex, std::memory_order_acq_rel) & indexMask;
+
+        return buffers[(size_t)readIndex];
     }
 
 private:
+    static constexpr int indexMask = 3, unread = 4;
+
     std::array<std::vector<float>, 3> buffers;
-    
-    // Indices for the 3 buffers: [0, 1, 2]
-    std::atomic<int> readIndex;
-    std::atomic<int> writeIndex;
-    std::atomic<int> dirtyIndex;
-    
-    std::atomic<bool> hasNewData;
+    int readIndex = 0;  // Reader only
+    int writeIndex = 1; // Writer only
+    std::atomic<int> transit { 2 }; // Index (bits 0-1) and unread flag (bit 2)
 };
 
 } // namespace steganography
