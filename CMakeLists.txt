@@ -22,6 +22,8 @@ add_subdirectory(JUCE)
 # Define the JUCE Plugin
 juce_add_plugin(SteganographyPlugin
     COMPANY_NAME "Manu Amigo"
+    # macOS allows no spaces here, and by default it has that of the company name
+    BUNDLE_ID com.ManuAmigo.SteganographyPlugin
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
