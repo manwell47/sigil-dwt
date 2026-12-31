@@ -19,7 +19,7 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
         
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         submodules: recursive
 
@@ -69,7 +69,7 @@ jobs:
 
     - name: Upload Build Log on Failure
       if: failure()
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: build_log_${{ matrix.os }}
         path: build_log.txt
@@ -126,7 +126,7 @@ jobs:
         fi
 
     - name: Upload ZIP
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: SIGIL_DWT_${{ runner.os }}
         path: SIGIL_DWT_${{ runner.os }}.zip
@@ -143,10 +143,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4 # Before the downloads, since it empties the folder
+      - uses: actions/checkout@v7 # Before the downloads, since it empties the folder
 
       - name: Download the ZIP of Every System
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: SIGIL_DWT_*
           merge-multiple: true
@@ -161,7 +161,7 @@ jobs:
 
       - name: Update Continuous Release
         if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: continuous
           name: Continuous Build
@@ -174,7 +174,7 @@ jobs:
 
       - name: Publish Stable Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: Sigil DWT ${{ github.ref_name }}
