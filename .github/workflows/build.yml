@@ -93,6 +93,10 @@ jobs:
         zip_file="$PWD/SIGIL_DWT_$RUNNER_OS.zip"
         cp LICENSE build/SteganographyPlugin_artefacts/Release/
         cd build/SteganographyPlugin_artefacts/Release
+        # JUCE only signs the bundle of the VST3, and macOS rejects an app with half a signature
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          codesign --force --sign - "Standalone/DWT Steganography.app"
+        fi
         zip -qry "$zip_file" LICENSE Standalone VST3
 
         # What the user will get must still be executable
@@ -102,7 +106,8 @@ jobs:
         if [ "$RUNNER_OS" = "macOS" ]; then
           test -x "Standalone/DWT Steganography.app/Contents/MacOS/DWT Steganography"
           test -x "VST3/DWT Steganography.vst3/Contents/MacOS/DWT Steganography"
-          codesign --verify --verbose "Standalone/DWT Steganography.app" "VST3/DWT Steganography.vst3"
+          codesign --verify --strict --verbose "Standalone/DWT Steganography.app"
+          codesign --verify --strict --verbose "VST3/DWT Steganography.vst3"
         else
           test -x "Standalone/DWT Steganography"
           test -f "VST3/DWT Steganography.vst3/Contents/x86_64-linux/DWT Steganography.so"
