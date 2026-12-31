@@ -43,7 +43,13 @@ jobs:
             libxcursor-dev libxrandr-dev xvfb
 
     - name: Configure CMake
+      if: runner.os != 'macOS'
       run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+    # For Intel and Apple Silicon. Without a deployment target, it would need the macOS of the runner.
+    - name: Configure CMake (macOS)
+      if: runner.os == 'macOS'
+      run: cmake -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
 
     - name: Build
       shell: bash
@@ -105,8 +111,13 @@ jobs:
         cd "$RUNNER_TEMP/unzipped"
         ls -lR .
         if [ "$RUNNER_OS" = "macOS" ]; then
-          test -x "Standalone/DWT Steganography.app/Contents/MacOS/DWT Steganography"
-          test -x "VST3/DWT Steganography.vst3/Contents/MacOS/DWT Steganography"
+          for bundle in "Standalone/DWT Steganography.app" "VST3/DWT Steganography.vst3"; do
+            binary="$bundle/Contents/MacOS/DWT Steganography"
+            test -x "$binary"
+            lipo "$binary" -verify_arch arm64 x86_64
+            lipo -info "$binary"
+            vtool -show-build "$binary" | grep minos
+          done
           codesign --verify --strict --verbose "Standalone/DWT Steganography.app"
           codesign --verify --strict --verbose "VST3/DWT Steganography.vst3"
         else
